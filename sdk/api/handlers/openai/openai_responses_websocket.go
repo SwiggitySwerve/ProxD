@@ -130,6 +130,7 @@ type responsesWebsocketWriter struct {
 	conn    *websocket.Conn
 	writeMu sync.Mutex
 	closing atomic.Bool
+	pinging atomic.Bool
 }
 
 func newResponsesWebsocketWriter(conn *websocket.Conn) *responsesWebsocketWriter {
@@ -187,6 +188,8 @@ func (w *responsesWebsocketWriter) writePing() error {
 		return nil
 	}
 	defer w.writeMu.Unlock()
+	w.pinging.Store(true)
+	defer w.pinging.Store(false)
 	if w.closing.Load() {
 		return websocket.ErrCloseSent
 	}
@@ -279,6 +282,22 @@ func queueResponsesWebsocketKeepAliveInterval(intervals chan time.Duration, inte
 	intervals <- interval
 }
 
+// lockForTerminalWrite acquires writeMu for a terminal error or close frame.
+// When a keepalive Ping holds writeMu, it returns false so the caller can
+// hard-close the connection and interrupt a blocked Ping write. When a data
+// write holds writeMu, it waits for the in-flight frame to finish so the
+// terminal payload and close frame are not dropped to an abnormal 1006 close.
+func (w *responsesWebsocketWriter) lockForTerminalWrite() bool {
+	if w.writeMu.TryLock() {
+		return true
+	}
+	if w.pinging.Load() {
+		return false
+	}
+	w.writeMu.Lock()
+	return true
+}
+
 func (w *responsesWebsocketWriter) closeWithCloseFrame(closeCode int, closeReason string) (bool, error) {
 	if w == nil || w.conn == nil {
 		return false, nil
@@ -286,7 +305,7 @@ func (w *responsesWebsocketWriter) closeWithCloseFrame(closeCode int, closeReaso
 	if !w.closing.CompareAndSwap(false, true) {
 		return false, nil
 	}
-	if !w.writeMu.TryLock() {
+	if !w.lockForTerminalWrite() {
 		return false, w.conn.Close()
 	}
 	defer w.writeMu.Unlock()
@@ -311,7 +330,7 @@ func (w *responsesWebsocketWriter) closeWithPayloadAndCloseFrame(payload []byte,
 	if !w.closing.CompareAndSwap(false, true) {
 		return false, nil
 	}
-	if !w.writeMu.TryLock() {
+	if !w.lockForTerminalWrite() {
 		return false, w.conn.Close()
 	}
 	defer w.writeMu.Unlock()
