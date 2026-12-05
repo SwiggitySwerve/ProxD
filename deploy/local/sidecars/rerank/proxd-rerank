@@ -100,20 +100,20 @@ def codex_quota(cred):
     return reset, weekly.get("used_percent"), limited
 
 
-HISTORY_ACCOUNTS = []
+HISTORY = []  # [(accounts, error)]: the run's one prox-history read, failed or not
 
 
 def history_accounts():
-    """prox-history's accounts with emails, read once per run."""
-    if not HISTORY_ACCOUNTS:
-        REQUEST_COUNTS["GET"] = REQUEST_COUNTS.get("GET", 0) + 1
-        if TRACE:
-            print(f"trace: GET {HISTORY_URL}/v1/accounts", file=sys.stderr)
-        req = urllib.request.Request(HISTORY_URL + "/v1/accounts?reveal=true",
-                                     headers={"Authorization": f"Bearer {KEY}"})
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            HISTORY_ACCOUNTS.extend(json.load(resp)["accounts"])
-    return HISTORY_ACCOUNTS
+    """prox-history's accounts with emails, read once per run; a failed read fails every Claude probe."""
+    if not HISTORY:
+        try:
+            HISTORY.append((mgmt(HISTORY_URL, "GET", "/v1/accounts?reveal=true")["accounts"], None))
+        except Exception as e:
+            HISTORY.append((None, e))
+    accounts, error = HISTORY[0]
+    if error:
+        raise error
+    return accounts
 
 
 def claude_quota(cred):

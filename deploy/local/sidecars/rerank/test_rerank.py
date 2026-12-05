@@ -35,6 +35,7 @@ HISTORY = {"accounts": [
 
 class Stub(BaseHTTPRequestHandler):
     seen = []  # (method, path, user-agent sent to upstream)
+    history_down = False
 
     def _send(self, obj):
         body = json.dumps(obj).encode()
@@ -45,6 +46,9 @@ class Stub(BaseHTTPRequestHandler):
 
     def do_GET(self):
         Stub.seen.append(("GET", self.path, self.headers.get("Authorization")))
+        if Stub.history_down and self.path.startswith("/v1/accounts"):
+            self.send_error(503)
+            return
         self._send(HISTORY if self.path.startswith("/v1/accounts") else {"files": CREDS})
 
     def do_POST(self):
@@ -85,6 +89,15 @@ class RerankReadOnly(unittest.TestCase):
             accounts = {a["account"]: a for a in json.loads(state.read_text())["accounts"]}
         srv.shutdown()
         return accounts
+
+    def tearDown(self):
+        Stub.history_down = False
+
+    def test_history_down_is_read_once_and_every_claude_probe_is_unknown(self):
+        Stub.history_down = True
+        accounts = self.run_rerank("PROXD_")
+        self.assertEqual(len([p for _, p, _ in Stub.seen if p.startswith("/v1/accounts")]), 1)
+        self.assertEqual({a["probe_status"] for a in accounts.values()}, {"unknown"})
 
     def test_pre_rename_env_names_still_apply(self):
         accounts = self.run_rerank("CLI_PROXY_")
