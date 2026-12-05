@@ -17,8 +17,20 @@ CREDS = [
     {"name": "b.json", "email": "b@example.test", "provider": "claude", "auth_index": "ib", "priority": 100},
     {"name": "c.json", "email": "c@example.test", "provider": "claude", "auth_index": "ic", "priority": 100},
 ]
-USAGE_OK = {"five_hour": {"utilization": 10, "resets_at": "2026-01-01T00:00:00+00:00"},
-            "seven_day": {"utilization": 100, "resets_at": "2026-01-03T00:00:00+00:00"}}
+# prox-history's GET /v1/accounts: b's reading is current and fully used, a's polls are failing,
+# and c is not in it.
+HISTORY = {"accounts": [
+    {"provider": "claude", "instanceId": "stub", "email": "b@example.test", "status": "ok",
+     "observedAtMs": 1_767_225_600_000,
+     "windows": [{"id": "five-hour", "remainingPercent": 90, "resetAtMs": 1_767_229_200_000},
+                 {"id": "seven-day", "remainingPercent": 0, "resetAtMs": 1_767_398_400_000},
+                 {"id": "seven-day-fable", "remainingPercent": 50, "resetAtMs": 1_767_398_400_000}],
+     "extraUsage": {"isEnabled": True, "monthlyLimit": 5000, "usedCredits": 1250},
+     "dollarWindows": []},
+    {"provider": "claude", "instanceId": "stub", "email": "a@example.test", "status": "error",
+     "observedAtMs": 1_767_225_000_000,
+     "windows": [{"id": "seven-day", "remainingPercent": 10, "resetAtMs": 1_767_398_400_000}]},
+]}
 
 
 class Stub(BaseHTTPRequestHandler):
@@ -32,16 +44,12 @@ class Stub(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        Stub.seen.append(("GET", self.path, None))
-        self._send({"files": CREDS})
+        Stub.seen.append(("GET", self.path, self.headers.get("Authorization")))
+        self._send(HISTORY if self.path.startswith("/v1/accounts") else {"files": CREDS})
 
     def do_POST(self):
-        req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        Stub.seen.append(("POST", self.path, req["header"].get("User-Agent")))
-        if req["auth_index"] == "ib":  # b is the credential whose usage read succeeds
-            self._send({"status_code": 200, "body": json.dumps(USAGE_OK)})
-        else:  # a: usage endpoint 429; c: relay itself fails
-            self._send({"status_code": 429, "body": ""})
+        Stub.seen.append(("POST", self.path, None))
+        self._send({"status_code": 429, "body": ""})
 
     def do_PATCH(self):
         Stub.seen.append(("PATCH", self.path, None))
@@ -65,15 +73,14 @@ class RerankReadOnly(unittest.TestCase):
             instances.write_text(json.dumps({"instances": [{
                 "id": "stub", "provider": "claude", "base_url": f"http://127.0.0.1:{srv.server_port}",
                 "management_path": "/m"}]}))
-            config = tmp / "config.yaml"
-            config.write_text('upstream:\n    claude:\n        header-defaults:\n            user-agent: "claude-cli/9.9.9 (test)"\n')
             state = tmp / "state.json"
             state.write_text(json.dumps({"updated_at": 1000.0, "accounts": [
                 {"provider": "claude", "account": "a@example.test", "rank": 1, "priority": 100, "limited": False,
                  "used_percent": 40, "reset_at": 5000.0}]}))
             env = {k: v for k, v in os.environ.items() if not k.startswith(("PROXD_", "CLI_PROXY_"))}
             env.update({"HOME": str(tmp), f"{prefix}INSTANCES": str(instances), f"{prefix}MANAGEMENT_KEY_FILE": str(key),
-                        f"{prefix}RERANK_STATE": str(state), f"{prefix}CLAUDE_CONFIG": str(config)})
+                        f"{prefix}RERANK_STATE": str(state),
+                        "PROXD_HISTORY_URL": f"http://127.0.0.1:{srv.server_port}"})
             subprocess.run([str(SCRIPT)], env=env, check=True, capture_output=True)
             accounts = {a["account"]: a for a in json.loads(state.read_text())["accounts"]}
         srv.shutdown()
@@ -81,13 +88,23 @@ class RerankReadOnly(unittest.TestCase):
 
     def test_pre_rename_env_names_still_apply(self):
         accounts = self.run_rerank("CLI_PROXY_")
-        self.assertEqual({ua for m, _, ua in Stub.seen if m == "POST"}, {"claude-cli/9.9.9 (test)"})
         self.assertEqual(len(accounts), 3)
+
+    def test_claude_comes_from_prox_history_and_is_never_read_upstream(self):
+        accounts = self.run_rerank("PROXD_")
+        # One prox-history read with the management key; no usage relay POST, no PATCH, ever.
+        self.assertEqual({m for m, _, _ in Stub.seen}, {"GET"})
+        self.assertEqual([auth for m, path, auth in Stub.seen if path.startswith("/v1/accounts")],
+                         ["Bearer test-key"])
+        b = accounts["b@example.test"]
+        self.assertEqual((b["used_percent"], b["reset_at"], b["observed_at"]),
+                         (100, 1_767_398_400.0, 1_767_225_600.0))
+        self.assertEqual((b["extra_usage_enabled"], b["extra_usage_monthly_limit_usd"], b["extra_usage_used_usd"]),
+                         (True, 50.0, 12.5))
 
     def test_failed_probe_is_unknown_and_nothing_is_patched(self):
         accounts = self.run_rerank("PROXD_")
-        self.assertEqual({m for m, _, _ in Stub.seen}, {"GET", "POST"})  # no PATCH, ever
-        self.assertEqual({ua for m, _, ua in Stub.seen if m == "POST"}, {"claude-cli/9.9.9 (test)"})
+        self.assertNotIn("PATCH", {m for m, _, _ in Stub.seen})
         a, b, c = (accounts[f"{x}@example.test"] for x in "abc")
         # a: probe failed, keeps its previous reading and age; not limited, not re-timed
         self.assertEqual((a["probe_status"], a["limited"], a["used_percent"], a["observed_at"]),

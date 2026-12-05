@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Read-only quota observer for ProxD credentials.
 
-Reads each credential's upstream usage (weekly quota used %, reset time, limited
-flag) through the proxy's usage relay and writes an advisory ranking (soonest
-weekly reset first) to state.json for the Prometheus exporter. It never changes
+Reads each credential's usage (weekly quota used %, reset time, limited flag) and
+writes an advisory ranking (soonest weekly reset first) to state.json for the
+Prometheus exporter. Codex usage is read upstream through the proxy's usage relay.
+Claude usage comes from prox-history (GET /v1/accounts), which already reads it:
+Anthropic answers usage reads close together with 429, so reading it here as well
+spent the allowance prox-history reads with. It never changes
 the proxy: routing order is the proxy's own routing.strategy (soonest-reset),
 which compares credentials that share a priority. The only management calls are
 GET requests and the POST /requests/api-call usage read; --trace logs each one.
@@ -12,10 +15,8 @@ A probe that fails (timeout, HTTP 429 from the usage endpoint, bad body) records
 the credential as `unknown` and keeps its previous reading with its original
 `observed_at`; a failure never marks a credential limited.
 """
-import functools
 import json
 import os
-import re
 import sys
 import time
 import urllib.request
@@ -51,22 +52,9 @@ DRY_RUN = "--dry-run" in sys.argv  # probe and print, but do not write state.jso
 TRACE = "--trace" in sys.argv  # log every management request to stderr
 # Last ranking, read by the Prometheus exporter (proxd-exporter).
 STATE = env_path("RERANK_STATE", Path.home() / ".local/share/proxd/rerank/state.json")
-# The Claude usage probe uses the User-Agent the Claude proxy is configured with
-# (written by proxd-claude-ua-sync into header-defaults); this is the image default if unreadable.
-CLAUDE_CONFIG = env_path("CLAUDE_CONFIG", Path.home() / ".local/share/proxd/claude/config.yaml")
-CLAUDE_UA_FALLBACK = "claude-cli/2.1.280 (external, cli)"
+# prox-history, which holds every Claude account's latest usage reading (same management key).
+HISTORY_URL = (os.environ.get("PROXD_HISTORY_URL") or "http://127.0.0.1:18319").rstrip("/")
 REQUEST_COUNTS = {}
-
-
-@functools.lru_cache(maxsize=None)
-def claude_user_agent():
-    try:
-        m = re.search(r'header-defaults:\s*\n\s+user-agent:\s*"([^"]+)"', CLAUDE_CONFIG.read_text())
-    except OSError:
-        m = None
-    if not m:
-        print(f"claude: no header-defaults user-agent in {CLAUDE_CONFIG.name}; using {CLAUDE_UA_FALLBACK}", file=sys.stderr)
-    return m.group(1) if m else CLAUDE_UA_FALLBACK
 
 
 def mgmt(base, method, path, body=None):
@@ -112,19 +100,44 @@ def codex_quota(cred):
     return reset, weekly.get("used_percent"), limited
 
 
+HISTORY_ACCOUNTS = []
+
+
+def history_accounts():
+    """prox-history's accounts with emails, read once per run."""
+    if not HISTORY_ACCOUNTS:
+        REQUEST_COUNTS["GET"] = REQUEST_COUNTS.get("GET", 0) + 1
+        if TRACE:
+            print(f"trace: GET {HISTORY_URL}/v1/accounts", file=sys.stderr)
+        req = urllib.request.Request(HISTORY_URL + "/v1/accounts?reveal=true",
+                                     headers={"Authorization": f"Bearer {KEY}"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            HISTORY_ACCOUNTS.extend(json.load(resp)["accounts"])
+    return HISTORY_ACCOUNTS
+
+
 def claude_quota(cred):
-    u = upstream(cred, "https://api.anthropic.com/api/oauth/usage",
-                 {"anthropic-beta": "oauth-2025-04-20", "User-Agent": claude_user_agent()})
-    weekly = u["seven_day"]
-    limited = any((w or {}).get("utilization", 0) >= 100 for w in (u.get("five_hour"), weekly))
-    reset = datetime.fromisoformat(weekly["resets_at"])
-    EXTRAS[cred.get("email")] = claude_extras(u)
-    return reset, weekly.get("utilization"), limited
+    """The account's current reading in prox-history; never a read of Anthropic's usage endpoint."""
+    account = next((a for a in history_accounts() if a.get("provider") == "claude"
+                    and a.get("instanceId") == cred["_instance"] and a.get("email") == cred.get("email")), None)
+    if account is None:
+        raise RuntimeError("not in prox-history")
+    if account.get("status") != "ok":
+        raise RuntimeError(f"prox-history reading is {account.get('status')}")
+    windows = {w.get("id"): w for w in account.get("windows") or []}
+    weekly = windows.get("seven-day") or {}
+    if weekly.get("remainingPercent") is None or weekly.get("resetAtMs") is None:
+        raise RuntimeError("no weekly window")
+    limited = any((windows.get(i) or {}).get("remainingPercent") == 0 for i in ("five-hour", "seven-day"))
+    # observed_at is when prox-history read it, which may be up to its staleness ago.
+    EXTRAS[cred.get("email")] = {**claude_extras(account), "observed_at": account["observedAtMs"] / 1000}
+    return (datetime.fromtimestamp(weekly["resetAtMs"] / 1000, timezone.utc),
+            100 - weekly["remainingPercent"], limited)
 
 
 PROBES = {"codex": codex_quota, "claude": claude_quota}
 
-# Credit / spend-limit details captured as a side effect of the same usage calls,
+# Credit / spend-limit details captured as a side effect of the same usage reads,
 # keyed by account email, for the exporter (no extra upstream requests).
 EXTRAS = {}
 
@@ -152,21 +165,19 @@ def codex_extras(u):
     }
 
 
-def claude_extras(u):
-    limits = []
-    for key, window in u.items():
-        if isinstance(window, dict) and window.get("limit_dollars") is not None:
-            limits.append({"window": key, "limit_usd": _num(window.get("limit_dollars")),
-                           "used_usd": _num(window.get("used_dollars")),
-                           "remaining_usd": _num(window.get("remaining_dollars")),
-                           "resets_at": window.get("resets_at")})
-    extra = u.get("extra_usage") or {}
+def claude_extras(account):
+    """Spend limits and extra usage from a prox-history account (its `dollarWindows`, `extraUsage`)."""
+    limits = [{"window": w.get("key"), "limit_usd": _num(w.get("limitDollars")),
+               "used_usd": _num(w.get("usedDollars")), "remaining_usd": _num(w.get("remainingDollars")),
+               "resets_at": w.get("resetsAt")}
+              for w in account.get("dollarWindows") or [] if w.get("limitDollars") is not None]
+    extra = account.get("extraUsage") or {}
     return {
         "spend_limits": limits,
-        "extra_usage_enabled": extra.get("is_enabled"),
-        # extra_usage amounts are reported in cents
-        "extra_usage_monthly_limit_usd": (_num(extra.get("monthly_limit")) or 0) / 100 if extra.get("monthly_limit") is not None else None,
-        "extra_usage_used_usd": (_num(extra.get("used_credits")) or 0) / 100 if extra.get("used_credits") is not None else None,
+        "extra_usage_enabled": extra.get("isEnabled"),
+        # extra usage amounts are in cents
+        "extra_usage_monthly_limit_usd": (_num(extra.get("monthlyLimit")) or 0) / 100 if extra.get("monthlyLimit") is not None else None,
+        "extra_usage_used_usd": (_num(extra.get("usedCredits")) or 0) / 100 if extra.get("usedCredits") is not None else None,
     }
 
 
