@@ -36,6 +36,7 @@ HISTORY = {"accounts": [
 class Stub(BaseHTTPRequestHandler):
     seen = []  # (method, path, user-agent sent to upstream)
     history_down = False
+    history_redirect = False
 
     def _send(self, obj):
         body = json.dumps(obj).encode()
@@ -48,6 +49,12 @@ class Stub(BaseHTTPRequestHandler):
         Stub.seen.append(("GET", self.path, self.headers.get("Authorization")))
         if Stub.history_down and self.path.startswith("/v1/accounts"):
             self.send_error(503)
+            return
+        if Stub.history_redirect and self.path.startswith("/v1/accounts"):
+            self.send_response(302)
+            self.send_header("Location", "/elsewhere")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
             return
         self._send(HISTORY if self.path.startswith("/v1/accounts") else {"files": CREDS})
 
@@ -91,7 +98,13 @@ class RerankReadOnly(unittest.TestCase):
         return accounts
 
     def tearDown(self):
-        Stub.history_down = False
+        Stub.history_down = Stub.history_redirect = False
+
+    def test_history_redirect_is_not_followed(self):
+        Stub.history_redirect = True
+        accounts = self.run_rerank("PROXD_")
+        self.assertNotIn("/elsewhere", [p for _, p, _ in Stub.seen])
+        self.assertEqual({a["probe_status"] for a in accounts.values()}, {"unknown"})
 
     def test_history_down_is_read_once_and_every_claude_probe_is_unknown(self):
         Stub.history_down = True

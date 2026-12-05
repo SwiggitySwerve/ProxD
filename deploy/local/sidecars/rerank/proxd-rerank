@@ -57,6 +57,16 @@ HISTORY_URL = (os.environ.get("PROXD_HISTORY_URL") or "http://127.0.0.1:18319").
 REQUEST_COUNTS = {}
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Every request carries the management key: a redirect is an error, never followed."""
+
+    def redirect_request(self, *args):
+        return None
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
+
+
 def mgmt(base, method, path, body=None):
     # Read-only contract: any GET, and the POST that relays an upstream usage read. Nothing else.
     if not (method == "GET" or (method == "POST" and path == "/requests/api-call")):
@@ -71,7 +81,7 @@ def mgmt(base, method, path, body=None):
         data=json.dumps(body).encode() if body is not None else None,
         headers={"Authorization": f"Bearer {KEY}", "Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with OPENER.open(req, timeout=30) as resp:
         return json.load(resp)
 
 
