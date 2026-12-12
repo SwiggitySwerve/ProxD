@@ -577,4 +577,9 @@ Review follow-ups on the same branch:
   omit it). Without it a hub on the embedded fallback catalog strips the
   `configuration_update` items that switch to Persistent mid-session.
 - When the client catalog's default effort is missing or is a mode, the default falls back to
-  the first ordinary level, not the first listed entry.
+  the first ordinary level, not the first listed entry; a list of only modes has no default.
+- The embedded client catalog keeps main's hidden `gpt-6-chat-thinking` template (upstream's
+  refresh dropped it, which would list the model as visible and API-supported).
+- Not changed in Go: the remote registry catalog omits `support_configuration_update` for
+  `gpt-6.3-astra`. ProxD's catalog sidecar fills it in from the ChatGPT account's
+  `supports_reasoning_effort_updates`, so the sidecar remains its single owner.
