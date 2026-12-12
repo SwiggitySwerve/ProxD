@@ -244,6 +244,17 @@ class RegistryMergeTest(unittest.TestCase):
         entry = next(m for m in registry["codex-pro"] if m["id"] == "gpt-6.2-sol")
         self.assertEqual(entry["thinking"]["levels"], ["low", "medium", "high", "xhigh", "max"])
 
+    def test_new_model_keeps_effort_updates_when_the_account_supports_them(self):
+        # Without the flag the proxy strips configuration_update items (internal/thinking).
+        registry = registry_with_codex_sections()
+        self.catalog.apply_current_gpt_models(registry, [
+            account_model("gpt-6.3-astra", ["pro"], supports_reasoning_effort_updates=True),
+            account_model("gpt-6.3-luna", ["pro"]),
+        ])
+        by_id = {m["id"]: m for m in registry["codex-pro"]}
+        self.assertIs(by_id["gpt-6.3-astra"]["support_configuration_update"], True)
+        self.assertIs(by_id["gpt-6.3-luna"]["support_configuration_update"], False)
+
     def test_known_model_context_is_raised_in_its_plan_sections(self):
         registry = registry_with_codex_sections()
         self.catalog.apply_current_gpt_models(registry, [account_model("gpt-6.1-sol", ["plus", "pro"])])

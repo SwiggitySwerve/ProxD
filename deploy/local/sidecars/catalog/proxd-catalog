@@ -164,6 +164,7 @@ def openai_registry_entry(account_model: dict) -> dict:
         "supportedInputModalities": account_model.get("input_modalities") or ["text", "image"],
         "supportedOutputModalities": ["text"],
         "native_capabilities": {"web_search": bool(account_model.get("supports_search_tool", True))},
+        "support_configuration_update": bool(account_model.get("supports_reasoning_effort_updates")),
     }
 
 
