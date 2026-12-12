@@ -182,14 +182,14 @@ class CatalogTest(unittest.TestCase):
         proxy, catalog = self.start([credential()])
         self.assertEqual(catalog.proxy_base(), proxy.base_url)
 
-    def test_fetch_client_version_unlocks_gpt_6_2(self):
-        # gpt-6.2-sol and gpt-6.2-astra declare minimal_client_version 0.166.0; an older
-        # client_version gets a catalog without them.
+    def test_fetch_client_version_unlocks_gpt_6_3(self):
+        # gpt-6.3-astra declares minimal_client_version 0.177.0, but the account catalog
+        # lists it only for client_version 0.177.1 and newer.
         proxy, catalog = self.start([credential()])
         catalog.load_account_models()
         (call,) = proxy.api_calls()
         version = call["body"]["url"].split("client_version=", 1)[1].split("&", 1)[0]
-        self.assertGreaterEqual(tuple(int(part) for part in version.split(".")), (0, 166, 0))
+        self.assertGreaterEqual(tuple(int(part) for part in version.split(".")), (0, 177, 1))
         self.assertIn(version, call["body"]["header"]["User-Agent"])
 
 
