@@ -139,18 +139,19 @@ def _write_account_cache(seq: int, identity, models: list) -> None:
 def _claim_account(seq: int, name: str, account_id=None) -> None:
     """Record the credential (and account) this request sees, dropping a list from any other.
 
-    A claim is a write even when nothing is cached, so a reply to an older request for a
-    different credential or account can no longer land after it.
+    A claim is a write even when it matches the cache or nothing is cached, so no older request
+    can store or clear after it.
     """
     global _account_cache
     with _account_cache_lock:
-        cached_identity, _, last_seq = _account_cache
+        cached_identity, models, last_seq = _account_cache
         if seq < last_seq:
             return
         if cached_identity is not None and cached_identity[0] == name and \
                 account_id in (None, cached_identity[1]):
-            return
-        _account_cache = ((name, account_id), [], seq)
+            _account_cache = (cached_identity, models, seq)
+        else:
+            _account_cache = ((name, account_id), [], seq)
 
 
 def load_account_models() -> list:
@@ -196,7 +197,8 @@ def load_account_models() -> list:
     models = body.get("models") if isinstance(body, dict) else None
     if not isinstance(models, list):
         return _cached_account_models(name, account_id)
-    listed = [model for model in models if isinstance(model, dict) and model.get("slug")]
+    listed = [model for model in models if isinstance(model, dict)
+              and isinstance(model.get("slug"), str) and model["slug"].strip()]
     if models and not listed:
         return _cached_account_models(name, account_id)
     _write_account_cache(seq, (name, account_id), listed)

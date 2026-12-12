@@ -2347,3 +2347,63 @@ func TestCodexClientModelsResponse_CodexProListFitsOlderClientLimit(t *testing.T
 		}
 	}
 }
+
+// With a credential lacking modes (Free) and one declaring them (Pro), the offered modes must not
+// depend on which credential registered last: Ultra stays, Persistent needs every credential.
+func TestCodexClientModelsResponse_ModesDoNotDependOnRegistrationOrder(t *testing.T) {
+	free := &registry.ThinkingSupport{Levels: []string{"low", "medium", "high", "xhigh", "max"}}
+	pro := &registry.ThinkingSupport{Levels: []string{"low", "medium", "high", "xhigh", "max"}, Modes: []string{"ultra", "persistent"}}
+	efforts := func(t *testing.T, modelID string, order ...*registry.ThinkingSupport) []string {
+		t.Helper()
+		modelRegistry := registry.GetGlobalRegistry()
+		for i, thinking := range order {
+			clientID := fmt.Sprintf("%s-client-%d", modelID, i)
+			modelRegistry.RegisterClient(clientID, "codex", []*registry.ModelInfo{{
+				ID:              modelID,
+				MetadataModelID: "gpt-6.3-astra",
+				DisplayName:     "Modes order test",
+				Thinking:        thinking,
+			}})
+			t.Cleanup(func() { modelRegistry.UnregisterClient(clientID) })
+		}
+		var available []map[string]any
+		for _, model := range modelRegistry.GetAvailableModels("openai") {
+			if stringModelValue(model, "id") == modelID {
+				available = append(available, model)
+			}
+		}
+		models, _ := BuildResponseForClient(available, modelRegistry.GetModelProviders, false, "0.177.3")["models"].([]map[string]any)
+		for _, model := range models {
+			if stringModelValue(model, "slug") != modelID {
+				continue
+			}
+			var got []string
+			for _, level := range model["supported_reasoning_levels"].([]any) {
+				got = append(got, stringModelValue(level.(map[string]any), "effort"))
+			}
+			return got
+		}
+		t.Fatalf("%s missing from the response", modelID)
+		return nil
+	}
+	for _, tc := range []struct {
+		modelID string
+		order   []*registry.ThinkingSupport
+	}{
+		{"modes-order-pro-then-free", []*registry.ThinkingSupport{pro, free}},
+		{"modes-order-free-then-pro", []*registry.ThinkingSupport{free, pro}},
+	} {
+		t.Run(tc.modelID, func(t *testing.T) {
+			got := efforts(t, tc.modelID, tc.order...)
+			if !slices.Contains(got, "ultra") || slices.Contains(got, "persistent") {
+				t.Fatalf("efforts = %v, want ultra and no persistent", got)
+			}
+		})
+	}
+	t.Run("pro only", func(t *testing.T) {
+		got := efforts(t, "modes-order-pro-only", pro)
+		if !slices.Contains(got, "ultra") || !slices.Contains(got, "persistent") {
+			t.Fatalf("efforts = %v, want ultra and persistent", got)
+		}
+	})
+}

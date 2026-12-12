@@ -497,6 +497,10 @@ func applyCodexClientModelCapabilities(entry map[string]any, id, metadataID stri
 		return
 	}
 	// Preserve native template effort descriptions, but only advertise declared modes.
+	if anyModes, allModes, ok := registry.GetGlobalRegistry().GetModelThinkingModes(id); ok {
+		applyCodexClientModes(entry, codexClientModesAcrossCredentials(anyModes, allModes))
+		return
+	}
 	if info == nil || info.Thinking == nil {
 		info = registry.LookupStaticModelInfo(metadataID)
 	}
@@ -505,6 +509,26 @@ func applyCodexClientModelCapabilities(entry map[string]any, id, metadataID stri
 		modes = info.Thinking.Modes
 	}
 	applyCodexClientModes(entry, modes)
+}
+
+// codexClientModesAcrossCredentials picks the modes to offer when several credentials serve a
+// model, independent of registration order. Ultra is resolved by the client and reaches the
+// hub as ordinary effort levels, so one credential declaring it is enough. Persistent reaches
+// the hub as "disabled", which only a credential declaring the mode accepts, so every
+// credential must declare it.
+func codexClientModesAcrossCredentials(anyModes, allModes []string) []string {
+	modes := make([]string, 0, len(anyModes))
+	for _, mode := range anyModes {
+		if mode == "ultra" {
+			modes = append(modes, mode)
+		}
+	}
+	for _, mode := range allModes {
+		if mode != "ultra" {
+			modes = append(modes, mode)
+		}
+	}
+	return modes
 }
 
 func intersectThinkingSupport(a, b *registry.ThinkingSupport) *registry.ThinkingSupport {

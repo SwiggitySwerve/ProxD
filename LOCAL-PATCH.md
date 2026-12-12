@@ -592,11 +592,19 @@ Review follow-ups on the same branch:
   list it fetched for the same credential and account, so a refresh never serves the catalog
   without that capability once it has been seen. If the proxy cannot even list credentials,
   the list is reused only for the credential it came from. A list with entries but no usable
-  model also keeps it. An explicitly empty list, an unusable credential or a different
+  model (no non-blank string slug) also keeps it. An explicitly empty list, an unusable credential or a different
   credential or account clears it. Every cache write, including a request recording which
   credential and account it saw, is ordered by when its request started, so an older request
   can neither restore a cleared list, land a reply for another account, nor replace or clear a
   newer one.
+- Modes across credentials: upstream offers a model's modes from whichever credential
+  registered it last, so a Free credential (no modes) registered after a Pro one hid Ultra.
+  ProxD offers Ultra when any credential serving the model declares it (Codex resolves it to
+  ordinary effort levels) and Persistent only when every one does (it reaches the hub as
+  `disabled`, which only a credential declaring the mode accepts), in either order.
+- Not handled (as upstream): usage records for the successor of an accepted steer take the
+  parent's effort, not an effort update carried in the steer's own input. Only the usage
+  label is affected, and whether the upstream accepts such input on a steer is unverified.
 - Size: Codex clients before 0.177 refuse a model list over 1 MiB (0.177.3 accepts more). The
   `gpt-6.3-astra` template adds about 84 KB. The Codex hub registers only Codex models, and
   the Codex Pro list built from the embedded templates is 958,869 bytes for Codex 0.162; a test
