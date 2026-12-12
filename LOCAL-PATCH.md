@@ -592,8 +592,9 @@ Review follow-ups on the same branch:
   list it fetched for the same credential and account, so a refresh never serves the catalog
   without that capability once it has been seen. If the proxy cannot even list credentials,
   the list is reused only for the credential it came from. An explicitly empty list, an
-  unusable credential or a different credential or account clears it, and a fetch that
-  finishes after a clear cannot restore it.
+  unusable credential or a different credential or account clears it. Cache writes are ordered
+  by when their request started, so an older request can neither restore a cleared list nor
+  replace or clear a newer one.
 - Not handled: a catalog giving a mode-capable model only levels below `xhigh` (for example
   `levels: [medium]` with both modes). Codex 0.177.3 would then resolve Ultra's multi-agent
   effort to `persistent`, which the hub rejects. No listed model has that shape (both Astra

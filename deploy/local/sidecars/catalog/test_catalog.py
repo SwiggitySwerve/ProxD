@@ -23,6 +23,46 @@ AUTH_INDEX = "idx-target-0001"
 MODELS = [{"slug": "gpt-9", "visibility": "list", "context_window": 123456}]
 
 
+def models_reply(models):
+    return {"status_code": 200, "header": {}, "body": json.dumps({"models": models})}
+
+
+class Gate:
+    """A fake-proxy answer that holds its request until released, then returns value."""
+
+    def __init__(self, value):
+        self.value = value
+        self.entered = threading.Event()
+        self.opened = threading.Event()
+
+    def __call__(self):
+        self.entered.set()
+        assert self.opened.wait(10), "gate never released"
+        return self.value
+
+
+class Fetch:
+    """load_account_models() on a thread, started and held at gate until release()."""
+
+    def __init__(self, catalog, gate):
+        self.catalog = catalog
+        self.gate = gate
+        self.models = None
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+        assert gate.entered.wait(10), "fetch never reached its gate"
+
+    def _run(self):
+        self.models = self.catalog.load_account_models()
+
+    def release(self):
+        self.gate.opened.set()
+
+    def result(self):
+        self.thread.join(10)
+        return self.models
+
+
 def load_module():
     loader = importlib.machinery.SourceFileLoader("proxd_catalog_under_test", str(SCRIPT))
     spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -56,7 +96,8 @@ class FakeProxy:
             def do_GET(self):
                 self._record()
                 if self.path == "/v8/management/credentials":
-                    self._reply({"files": outer.credentials})
+                    files = outer.credentials
+                    self._reply({"files": files() if callable(files) else files})
                 else:
                     self.send_error(404)
 
@@ -67,7 +108,8 @@ class FakeProxy:
                     hook, outer.during_api_call = outer.during_api_call, None
                     if hook:
                         hook()
-                    self._reply(outer.api_call_reply)
+                    reply = outer.api_call_reply
+                    self._reply(reply() if callable(reply) else reply)
                 else:
                     self.send_error(404)
 
@@ -256,18 +298,44 @@ class CatalogTest(unittest.TestCase):
         proxy.close()
         self.assertEqual(catalog.load_account_models(), [])
 
-    def test_overlapping_fetches_keep_the_newest_reply(self):
+    def test_a_reply_to_an_older_request_does_not_replace_a_newer_one(self):
         proxy, catalog = self.start([credential()])
-        newer = [{"slug": "gpt-10", "visibility": "list"}]
+        older = [{"slug": "gpt-10", "visibility": "list"}]
 
         def fetch_again_then_change_the_reply():
             self.assertEqual(catalog.load_account_models(), MODELS)
-            proxy.api_call_reply = {"status_code": 200, "header": {}, "body": json.dumps({"models": newer})}
+            proxy.api_call_reply = {"status_code": 200, "header": {}, "body": json.dumps({"models": older})}
 
         proxy.during_api_call = fetch_again_then_change_the_reply
-        self.assertEqual(catalog.load_account_models(), newer)
+        self.assertEqual(catalog.load_account_models(), older)
         proxy.api_call_reply = {"status_code": 429, "header": {}, "body": "{}"}
-        self.assertEqual(catalog.load_account_models(), newer)
+        self.assertEqual(catalog.load_account_models(), MODELS)
+
+    def test_a_newer_empty_reply_wins_over_an_older_request_finishing_first(self):
+        proxy, catalog = self.start([credential()])
+        first, second = Gate(models_reply(MODELS)), Gate(models_reply([]))
+        replies = [first, second]
+        proxy.api_call_reply = lambda: replies.pop(0)()
+        older = Fetch(catalog, first)
+        newer = Fetch(catalog, second)
+        older.release()
+        self.assertEqual(older.result(), MODELS)
+        newer.release()
+        self.assertEqual(newer.result(), [])
+        proxy.api_call_reply = {"status_code": 429, "header": {}, "body": "{}"}
+        self.assertEqual(catalog.load_account_models(), [])
+
+    def test_an_older_credential_lookup_does_not_clear_newer_models(self):
+        proxy, catalog = self.start([credential()])
+        stale = Gate([credential(disabled=True)])
+        lookups = [stale]
+        proxy.credentials = lambda: lookups.pop(0)() if lookups else [credential()]
+        older = Fetch(catalog, stale)
+        self.assertEqual(catalog.load_account_models(), MODELS)
+        older.release()
+        self.assertEqual(older.result(), [])
+        proxy.api_call_reply = {"status_code": 429, "header": {}, "body": "{}"}
+        self.assertEqual(catalog.load_account_models(), MODELS)
 
     def test_unavailable_credential_drops_the_last_account_models(self):
         proxy, catalog = self.start([credential()])
