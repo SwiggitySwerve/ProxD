@@ -549,3 +549,22 @@ all-cooled round like this: a refusal before the round starts is part of the err
 round saves, so it is still returned when no recheck succeeds; a refusal of the half-open
 trial itself does not change the saved error, so the request returns what it would have
 returned before the trial ran (usually the cooldown 429).
+
+## Upstream Codex mode cherry-picks (2026-12-12)
+
+ProxD stays on the `v8.0.80` base. Four upstream commits from `v8.1.23` were cherry-picked
+(`-x`, so each names its source) to support GPT-6.3 Astra's Ultra and Persistent modes:
+`ffe3be244` (catalog add), `e6a095940` (catalog remove), `f54522960` (websocket usage records
+inherit reasoning effort) and `d059100f2` (persistent and ultra modes). Picked in upstream's
+order, the embedded catalog ends with the same single `gpt-6.3-astra` entry per Codex plan as
+`v8.1.23`.
+
+Two adaptations, both in the `d059100f2` pick:
+
+- `internal/thinking/validate.go` conflicted: upstream's version of `ValidateConfig` has
+  `userDefined` and `sameFamily` handling that ProxD's base lacks. ProxD's validation is kept
+  as is, and upstream's one new rule is added in front of the capability switch: a Responses
+  request to Codex whose effort is `disabled` (Codex's wire value for Persistent) passes
+  through unchanged when the model declares the `persistent` mode.
+- `internal/registry/model_registry.go` imports `slices`, which upstream's `cloneModelInfo`
+  change uses and ProxD's base did not import.
