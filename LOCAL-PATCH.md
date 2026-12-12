@@ -583,7 +583,6 @@ Review follow-ups on the same branch:
 - Not changed in Go: the remote registry catalog omits `support_configuration_update` for
   `gpt-6.3-astra`. ProxD's catalog sidecar fills it in from the ChatGPT account's
   `supports_reasoning_effort_updates`, so the sidecar remains its single owner.
-  the first ordinary level, not the first listed entry.
 
 ## Upstream Codex and Claude fix cherry-picks (2026-12-12)
 
