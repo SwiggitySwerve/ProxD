@@ -2312,3 +2312,38 @@ func TestCodexClientModelsResponse_EmbeddedGPT62SolAndGPT55OmitAudio(t *testing.
 		}
 	}
 }
+
+// Codex clients before 0.177 refuse a model list over 1 MiB. The Codex hub registers only Codex
+// models, and the embedded templates for a Codex Pro account must stay under that limit for them.
+func TestCodexClientModelsResponse_CodexProListFitsOlderClientLimit(t *testing.T) {
+	const olderClientLimit = 1 << 20
+	modelRegistry := registry.GetGlobalRegistry()
+	clientID := "codex-pro-size-limit-test-client"
+	codexPro := registry.GetCodexProModels()
+	modelRegistry.RegisterClient(clientID, "codex", codexPro)
+	t.Cleanup(func() { modelRegistry.UnregisterClient(clientID) })
+
+	wanted := make(map[string]struct{}, len(codexPro))
+	for _, model := range codexPro {
+		wanted[model.ID] = struct{}{}
+	}
+	var available []map[string]any
+	for _, model := range modelRegistry.GetAvailableModels("openai") {
+		if _, ok := wanted[stringModelValue(model, "id")]; ok {
+			available = append(available, model)
+		}
+	}
+	if len(available) != len(wanted) {
+		t.Fatalf("available Codex Pro models = %d, want %d", len(available), len(wanted))
+	}
+
+	for _, clientVersion := range []string{"0.162.0", "0.176.0"} {
+		body, err := MarshalCompact(BuildResponseForClient(available, modelRegistry.GetModelProviders, false, clientVersion))
+		if err != nil {
+			t.Fatalf("marshal for %s: %v", clientVersion, err)
+		}
+		if len(body) > olderClientLimit {
+			t.Fatalf("Codex Pro model list for client %s is %d bytes, over the %d byte limit", clientVersion, len(body), olderClientLimit)
+		}
+	}
+}
