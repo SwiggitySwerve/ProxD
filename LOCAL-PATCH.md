@@ -603,8 +603,9 @@ Review follow-ups on the same branch:
 ## Upstream Codex and Claude fix cherry-picks (2026-12-12)
 
 36 more upstream commits from `v8.0.80..v8.1.23` were cherry-picked (`-x`) in upstream order,
-all clean, after a survey of the range for ProxD's deployed Codex and Claude paths. Two of them
-(`b2e331626`, `7075ec9ee`) were later reverted on the same branch; see below.
+all clean, after a survey of the range for ProxD's deployed Codex and Claude paths. Five of them
+were later reverted on the same branch after review, leaving 31 in effect; they are marked
+*(reverted)* here and explained below.
 
 - `6d703fdf4` fix(codex): sync temp file before close and rename in WriteJSONFileAtomic
 - `7a5dee520` fix(claude): preserve native haiku helpers on custom base URLs
@@ -617,18 +618,18 @@ all clean, after a survey of the range for ProxD's deployed Codex and Claude pat
 - `f73b8132d` fix(claude): stabilize advisor system prompt placement
 - `335b69879` fix(codex): handle nil auth in websocket streams
 - `d71e9dcd7` fix(auth): recognize codex-acp user agents in Codex SIWC bypass
-- `7ec25aaaf` fix(codex): track streamed message text deltas per output item in Chat Completio
+- `7ec25aaaf` fix(codex): track streamed message text deltas per output item in Chat Completio *(reverted)*
 - `1197f549b` fix(config): preserve explicit false values for pointer-backed bool fields in YA
 - `f35943abc` fix(auth): fix pendingBuf corruption and split-line handling in StreamRewriter
-- `7075ec9ee` fix(translator): handle Claude SSE errors, tool_choice none, and allowed_tools i
+- `7075ec9ee` fix(translator): handle Claude SSE errors, tool_choice none, and allowed_tools i *(reverted)*
 - `46c3467a2` fix(codex): renew websocket read deadline on active heartbeats and new turns
-- `b2e331626` fix(codex): fail over in-stream billing quota errors during bootstrap buffering
+- `b2e331626` fix(codex): fail over in-stream billing quota errors during bootstrap buffering *(reverted)*
 - `dbe641f28` fix(watcher): keep watching config.yaml across atomic rename replacements
 - `e427d6be9` fix(openai): recognize codex client headers for responses terminal events
 - `4fba8f1ad` fix(management): apply per-credential model aliases immediately on field patch
-- `63eb891f5` feat(claude): support configurable cloak entrypoint and system-prompt prefix
+- `63eb891f5` feat(claude): support configurable cloak entrypoint and system-prompt prefix *(reverted)*
 - `e9b7e9acf` fix(claude): preserve and expose OAuth plan tier metadata in v8 credentials
-- `d30609e11` fix(claude): align billing version and User-Agent entrypoint under stabilize-dev
+- `d30609e11` fix(claude): align billing version and User-Agent entrypoint under stabilize-dev *(reverted)*
 - `91dedfc5d` fix(claude): allow system role in custom base URL local token counts
 - `fff7817b7` fix(codex): use a modern token estimate for gpt-6 models
 - `63ae1fdcf` fix(openai): normalize non-string error.code in responses websocket error frames
@@ -640,6 +641,7 @@ all clean, after a survey of the range for ProxD's deployed Codex and Claude pat
 - `b2e9927fc` fix(codex): complete request header passthrough for HTTP and WebSocket
 - `5bb82b203` fix(util): reconcile shared property constraints across anyOf and oneOf branches
 - `50c994ce1` fix(codex): preserve active websocket turn attempt context on Home stream error
+  (only reached under Home dispatch; a no-op on standalone hubs, kept to stay close to upstream)
 - `eb589ad97` perf(claude): avoid quadratic root lookups when stripping tool_use provenance fi
 - `a2f218938` fix(translator): resolve unique bare namespaced tool calls in Claude Responses t
 
@@ -668,7 +670,7 @@ Left out on purpose:
     overwritten.
   - `6021aba94` and `883470523`, which needs its helper: atomic Claude saves rename over a
     symlinked credential file and leave its target stale.
-  - Reverted after picking, because review reproduced lost failover:
+  - Reverted after picking, because review reproduced a regression or found the pick unused:
     - `7075ec9ee`: the Claude Responses translator emits `response.failed` for an
       `overloaded_error` that follows HTTP 200, before the executor reports the error, so the
       conductor commits the stream instead of failing over to a healthy credential.
@@ -676,6 +678,17 @@ Left out on purpose:
       disconnect handler end a pinned continuation before the replay guard can ask for a fresh
       connection, and expose one credential's Retry-After while others are healthy (needs
       `df35c451a` and `187dc5e6f` first).
+    - `7ec25aaaf`: streamed Chat Completions from Codex keep two states for one message when
+      `output_item.added` carries only the item ID and the text delta only the output index;
+      `output_item.done` then finds the state without the delta and repeats the text
+      (`AlphaAlpha`). The later upstream translator commits do not address it. ProxD's Codex
+      clients use native Responses, which this translator does not touch.
+    - `63eb891f5` and `d30609e11`, which needs its User-Agent helper: cloak-only configuration
+      (including a system-prompt prefix file reader) that the Claude hub does not use, shipped
+      without its follow-up fix `4264d35a8` for the `sdk-cli` entrypoint; `d30609e11` only acts
+      under `stabilize-device-profile`, which the hub leaves off.
+    - Reverting `7075ec9ee` also removes `a2f218938`'s alias for the unfiltered tool winners
+      and its `allowed_tools` subtest, both of which only made sense with that filter.
 
 Still to port by hand against ProxD's conductor: `4b6f627dd` (ChatGPT
 `subscription_sharing_usage_limit_exceeded` as a quota 429), `df35c451a` and `187dc5e6f`
