@@ -182,14 +182,14 @@ class CatalogTest(unittest.TestCase):
         proxy, catalog = self.start([credential()])
         self.assertEqual(catalog.proxy_base(), proxy.base_url)
 
-    def test_fetch_client_version_unlocks_gpt_6_2(self):
-        # gpt-6.2-sol and gpt-6.2-astra declare minimal_client_version 0.166.0; an older
-        # client_version gets a catalog without them.
+    def test_fetch_client_version_unlocks_gpt_6_3(self):
+        # gpt-6.3-astra declares minimal_client_version 0.177.0, but the account catalog
+        # lists it only for client_version 0.177.1 and newer.
         proxy, catalog = self.start([credential()])
         catalog.load_account_models()
         (call,) = proxy.api_calls()
         version = call["body"]["url"].split("client_version=", 1)[1].split("&", 1)[0]
-        self.assertGreaterEqual(tuple(int(part) for part in version.split(".")), (0, 166, 0))
+        self.assertGreaterEqual(tuple(int(part) for part in version.split(".")), (0, 177, 1))
         self.assertIn(version, call["body"]["header"]["User-Agent"])
 
 
@@ -243,6 +243,17 @@ class RegistryMergeTest(unittest.TestCase):
         self.catalog.apply_current_gpt_models(registry, [account_model("gpt-6.2-sol", ["pro"])])
         entry = next(m for m in registry["codex-pro"] if m["id"] == "gpt-6.2-sol")
         self.assertEqual(entry["thinking"]["levels"], ["low", "medium", "high", "xhigh", "max"])
+
+    def test_new_model_keeps_effort_updates_when_the_account_supports_them(self):
+        # Without the flag the proxy strips configuration_update items (internal/thinking).
+        registry = registry_with_codex_sections()
+        self.catalog.apply_current_gpt_models(registry, [
+            account_model("gpt-6.3-astra", ["pro"], supports_reasoning_effort_updates=True),
+            account_model("gpt-6.3-luna", ["pro"]),
+        ])
+        by_id = {m["id"]: m for m in registry["codex-pro"]}
+        self.assertIs(by_id["gpt-6.3-astra"]["support_configuration_update"], True)
+        self.assertIs(by_id["gpt-6.3-luna"]["support_configuration_update"], False)
 
     def test_known_model_context_is_raised_in_its_plan_sections(self):
         registry = registry_with_codex_sections()

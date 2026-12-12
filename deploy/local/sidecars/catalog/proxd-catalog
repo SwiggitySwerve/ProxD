@@ -57,8 +57,8 @@ FORWARD_HEADERS = ("Authorization", "User-Agent", "originator", "Accept", "versi
 REGISTRY_UPSTREAM = "https://raw.githubusercontent.com/router-for-me/models/refs/heads/main/models.json"
 EXTRA_MODELS = Path.home() / ".config/proxd/catalog/extra-models.json"
 CODEX_REGISTRY_UPSTREAM = "https://raw.githubusercontent.com/router-for-me/models/refs/heads/main/codex_client_models.json"
-# The account catalog hides models whose minimal_client_version is above this (gpt-6.2-* needs 0.166.0).
-CODEX_CLIENT_VERSION = "0.169.0"
+# The account catalog hides models whose minimal_client_version is above this (gpt-6.3-astra declares 0.177.0 but the account lists it only from 0.177.1).
+CODEX_CLIENT_VERSION = "0.177.3"
 # Account plan -> proxy registry section, as sdk/cliproxy/service_models.go picks it for a Codex credential.
 PLAN_SECTIONS = {"pro": "codex-pro", "plus": "codex-plus", "team": "codex-team", "business": "codex-team",
                  "go": "codex-team", "free": "codex-free"}
@@ -164,6 +164,7 @@ def openai_registry_entry(account_model: dict) -> dict:
         "supportedInputModalities": account_model.get("input_modalities") or ["text", "image"],
         "supportedOutputModalities": ["text"],
         "native_capabilities": {"web_search": bool(account_model.get("supports_search_tool", True))},
+        "support_configuration_update": bool(account_model.get("supports_reasoning_effort_updates")),
     }
 
 
