@@ -587,7 +587,8 @@ Review follow-ups on the same branch:
 ## Upstream Codex and Claude fix cherry-picks (2026-12-12)
 
 36 more upstream commits from `v8.0.80..v8.1.23` were cherry-picked (`-x`) in upstream order,
-all clean, after a survey of the range for ProxD's deployed Codex and Claude paths:
+all clean, after a survey of the range for ProxD's deployed Codex and Claude paths. Two of them
+(`b2e331626`, `7075ec9ee`) were later reverted on the same branch; see below.
 
 - `6d703fdf4` fix(codex): sync temp file before close and rename in WriteJSONFileAtomic
 - `7a5dee520` fix(claude): preserve native haiku helpers on custom base URLs
@@ -651,6 +652,14 @@ Left out on purpose:
     overwritten.
   - `6021aba94` and `883470523`, which needs its helper: atomic Claude saves rename over a
     symlinked credential file and leave its target stale.
+  - Reverted after picking, because review reproduced lost failover:
+    - `7075ec9ee`: the Claude Responses translator emits `response.failed` for an
+      `overloaded_error` that follows HTTP 200, before the executor reports the error, so the
+      conductor commits the stream instead of failing over to a healthy credential.
+    - `b2e331626`: in-stream Codex billing errors classified as 429 let the websocket
+      disconnect handler end a pinned continuation before the replay guard can ask for a fresh
+      connection, and expose one credential's Retry-After while others are healthy (needs
+      `df35c451a` and `187dc5e6f` first).
 
 Still to port by hand against ProxD's conductor: `4b6f627dd` (ChatGPT
 `subscription_sharing_usage_limit_exceeded` as a quota 429), `df35c451a` and `187dc5e6f`
