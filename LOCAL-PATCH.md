@@ -610,14 +610,14 @@ Review follow-ups on the same branch:
 ## Upstream Codex and Claude fix cherry-picks (2026-12-12)
 
 36 more upstream commits from `v8.0.80..v8.1.23` were cherry-picked (`-x`) in upstream order,
-all clean, after a survey of the range for ProxD's deployed Codex and Claude paths. Five of them
-were later reverted on the same branch after review, leaving 31 in effect; they are marked
+all clean, after a survey of the range for ProxD's deployed Codex and Claude paths. Six of them
+were later reverted on the same branch after review, leaving 30 in effect; they are marked
 *(reverted)* here and explained below.
 
 - `6d703fdf4` fix(codex): sync temp file before close and rename in WriteJSONFileAtomic
 - `7a5dee520` fix(claude): preserve native haiku helpers on custom base URLs
 - `8cab158fe` fix(translator): preserve cache_control on Responses tool outputs for Claude
-- `c71aa824e` fix(claude): preserve adjacent same-response thinking blocks in openai responses
+- `c71aa824e` fix(claude): preserve adjacent same-response thinking blocks in openai responses translation
 - `7f22743a0` fix(codex): preserve requested Responses include values by upstream backend
 - `5621004e1` fix(translator): preserve Claude max token finish reason
 - `75d03aea2` fix(thinking): disable invalid Claude budgets
@@ -625,10 +625,10 @@ were later reverted on the same branch after review, leaving 31 in effect; they 
 - `f73b8132d` fix(claude): stabilize advisor system prompt placement
 - `335b69879` fix(codex): handle nil auth in websocket streams
 - `d71e9dcd7` fix(auth): recognize codex-acp user agents in Codex SIWC bypass
-- `7ec25aaaf` fix(codex): track streamed message text deltas per output item in Chat Completio *(reverted)*
-- `1197f549b` fix(config): preserve explicit false values for pointer-backed bool fields in YA
+- `7ec25aaaf` fix(codex): track streamed message text deltas per output item in Chat Completions translator *(reverted)*
+- `1197f549b` fix(config): preserve explicit false values for pointer-backed bool fields in YAML save
 - `f35943abc` fix(auth): fix pendingBuf corruption and split-line handling in StreamRewriter
-- `7075ec9ee` fix(translator): handle Claude SSE errors, tool_choice none, and allowed_tools i *(reverted)*
+- `7075ec9ee` fix(translator): handle Claude SSE errors, tool_choice none, and allowed_tools in Responses translator *(reverted)*
 - `46c3467a2` fix(codex): renew websocket read deadline on active heartbeats and new turns
 - `b2e331626` fix(codex): fail over in-stream billing quota errors during bootstrap buffering *(reverted)*
 - `dbe641f28` fix(watcher): keep watching config.yaml across atomic rename replacements
@@ -636,7 +636,7 @@ were later reverted on the same branch after review, leaving 31 in effect; they 
 - `4fba8f1ad` fix(management): apply per-credential model aliases immediately on field patch
 - `63eb891f5` feat(claude): support configurable cloak entrypoint and system-prompt prefix *(reverted)*
 - `e9b7e9acf` fix(claude): preserve and expose OAuth plan tier metadata in v8 credentials
-- `d30609e11` fix(claude): align billing version and User-Agent entrypoint under stabilize-dev *(reverted)*
+- `d30609e11` fix(claude): align billing version and User-Agent entrypoint under stabilize-device-profile *(reverted)*
 - `91dedfc5d` fix(claude): allow system role in custom base URL local token counts
 - `fff7817b7` fix(codex): use a modern token estimate for gpt-6 models
 - `63ae1fdcf` fix(openai): normalize non-string error.code in responses websocket error frames
@@ -646,11 +646,11 @@ were later reverted on the same branch after review, leaving 31 in effect; they 
 - `cc4501058` fix(helps): release TransportCache mutex before calling build in Get
 - `cd81979d0` fix(registry): deduplicate per-client model registrations in ModelRegistry
 - `b2e9927fc` fix(codex): complete request header passthrough for HTTP and WebSocket
-- `5bb82b203` fix(util): reconcile shared property constraints across anyOf and oneOf branches
-- `50c994ce1` fix(codex): preserve active websocket turn attempt context on Home stream error
+- `5bb82b203` fix(util): reconcile shared property constraints across anyOf and oneOf branches *(reverted)*
+- `50c994ce1` fix(codex): preserve active websocket turn attempt context on Home stream error invalidation
   (only reached under Home dispatch; a no-op on standalone hubs, kept to stay close to upstream)
-- `eb589ad97` perf(claude): avoid quadratic root lookups when stripping tool_use provenance fi
-- `a2f218938` fix(translator): resolve unique bare namespaced tool calls in Claude Responses t
+- `eb589ad97` perf(claude): avoid quadratic root lookups when stripping tool_use provenance fields
+- `a2f218938` fix(translator): resolve unique bare namespaced tool calls in Claude Responses translator
 
 Left out on purpose:
 
@@ -694,6 +694,11 @@ Left out on purpose:
       (including a system-prompt prefix file reader) that the Claude hub does not use, shipped
       without its follow-up fix `4264d35a8` for the `sdk-cli` entrypoint; `d30609e11` only acts
       under `stabilize-device-profile`, which the hub leaves off.
+    - `5bb82b203`: merging `anyOf`/`oneOf` branches for Claude tool schemas drops differing
+      nested `properties` while keeping `required` and `additionalProperties: false`, so a
+      nested object can become impossible to satisfy, and it skips boolean `true` branches, so
+      a branch that allows anything no longer stops a property being narrowed to one value.
+      Claude Code passthrough does not use this conversion.
     - Reverting `7075ec9ee` also removes `a2f218938`'s alias for the unfiltered tool winners
       and its `allowed_tools` subtest, both of which only made sense with that filter.
 
