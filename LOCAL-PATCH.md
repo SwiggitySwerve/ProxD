@@ -593,15 +593,18 @@ Review follow-ups on the same branch:
   without that capability once it has been seen. If the proxy cannot even list credentials,
   the list is reused only for the credential it came from. A list with entries but no usable
   model (no non-blank string slug) also keeps it. An explicitly empty list, an unusable credential or a different
-  credential or account clears it. Every cache write, including a request recording which
-  credential and account it saw, is ordered by when its request started, so an older request
-  can neither restore a cleared list, land a reply for another account, nor replace or clear a
-  newer one.
+  credential or account clears it. Which credential and account is current is ordered by when
+  each request started, so an older request can neither switch nor clear it after a newer one
+  confirmed it. A fetched list is stored only for the current credential and account and only if
+  no newer request stored first, so an overlapping failure cannot lose a good fetch. Models the
+  sidecar adds from the account keep their Ultra and Persistent modes, and malformed plan or
+  effort entries are ignored.
 - Modes across credentials: upstream offers a model's modes from whichever credential
   registered it last, so a Free credential (no modes) registered after a Pro one hid Ultra.
   ProxD offers Ultra when any credential serving the model declares it (Codex resolves it to
   ordinary effort levels) and Persistent only when every one does (it reaches the hub as
-  `disabled`, which only a credential declaring the mode accepts), in either order.
+  `disabled`, which only a credential declaring the mode accepts), in either order and also
+  when credentials configure thinking explicitly.
 - Not handled (as upstream): usage records for the successor of an accepted steer take the
   parent's effort, not an effort update carried in the steer's own input. Only the usage
   label is affected, and whether the upstream accepts such input on a steer is unverified.

@@ -2407,3 +2407,56 @@ func TestCodexClientModelsResponse_ModesDoNotDependOnRegistrationOrder(t *testin
 		}
 	})
 }
+
+// Credentials with explicit thinking configuration follow the same mode policy, and removing the
+// only credential that declares Persistent stops offering it.
+func TestCodexClientModelsResponse_ExplicitThinkingModesDoNotDependOnRegistrationOrder(t *testing.T) {
+	levels := []string{"low", "medium", "high", "xhigh", "max"}
+	plain := &registry.ThinkingSupport{Levels: levels}
+	capable := &registry.ThinkingSupport{Levels: levels, Modes: []string{"ultra", "persistent"}}
+	modelRegistry := registry.GetGlobalRegistry()
+	register := func(clientID, modelID string, thinking *registry.ThinkingSupport) {
+		modelRegistry.RegisterClient(clientID, "codex", []*registry.ModelInfo{{
+			ID: modelID, MetadataModelID: "gpt-6.3-astra", DisplayName: "Explicit modes test",
+			Thinking: thinking, ExplicitThinking: true,
+		}})
+		t.Cleanup(func() { modelRegistry.UnregisterClient(clientID) })
+	}
+	efforts := func(modelID string) []string {
+		var available []map[string]any
+		for _, model := range modelRegistry.GetAvailableModels("openai") {
+			if stringModelValue(model, "id") == modelID {
+				available = append(available, model)
+			}
+		}
+		models, _ := BuildResponseForClient(available, modelRegistry.GetModelProviders, false, "0.177.3")["models"].([]map[string]any)
+		for _, model := range models {
+			if stringModelValue(model, "slug") == modelID {
+				var got []string
+				for _, level := range model["supported_reasoning_levels"].([]any) {
+					got = append(got, stringModelValue(level.(map[string]any), "effort"))
+				}
+				return got
+			}
+		}
+		t.Fatalf("%s missing from the response", modelID)
+		return nil
+	}
+
+	register("explicit-a-plain", "explicit-modes-capable-last", plain)
+	register("explicit-b-capable", "explicit-modes-capable-last", capable)
+	register("explicit-c-capable", "explicit-modes-capable-first", capable)
+	register("explicit-d-plain", "explicit-modes-capable-first", plain)
+	for _, modelID := range []string{"explicit-modes-capable-last", "explicit-modes-capable-first"} {
+		if got := efforts(modelID); !slices.Contains(got, "ultra") || slices.Contains(got, "persistent") {
+			t.Fatalf("%s efforts = %v, want ultra and no persistent", modelID, got)
+		}
+	}
+
+	register("explicit-e-capable", "explicit-modes-after-removal", capable)
+	register("explicit-f-plain", "explicit-modes-after-removal", plain)
+	modelRegistry.UnregisterClient("explicit-e-capable")
+	if got := efforts("explicit-modes-after-removal"); slices.Contains(got, "ultra") || slices.Contains(got, "persistent") {
+		t.Fatalf("efforts after the capable credential left = %v, want no modes", got)
+	}
+}
