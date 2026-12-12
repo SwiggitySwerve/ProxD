@@ -1944,15 +1944,17 @@ func (r *ModelRegistry) GetModelInfo(modelID, provider string) *ModelInfo {
 	return nil
 }
 
-// GetModelThinkingModes reports the thinking modes clients registered for modelID declare:
-// anyModes holds those at least one client declares and allModes those every client declares,
-// each in first-seen order over sorted client IDs. ok is false when no client registered it.
+// GetModelThinkingModes reports the thinking modes declared by the clients that registered
+// modelID with thinking metadata: anyModes holds those at least one declares and allModes those
+// every one declares, each in first-seen order over sorted client IDs. Clients registering the
+// model without thinking metadata declare nothing either way. ok is false when no client
+// registered it with thinking metadata.
 func (r *ModelRegistry) GetModelThinkingModes(modelID string) (anyModes, allModes []string, ok bool) {
 	r.mutex.RLock()
 	defer r.mutex.RUnlock()
 	clientIDs := make([]string, 0, len(r.clientModelInfos))
 	for clientID, infos := range r.clientModelInfos {
-		if infos[modelID] != nil {
+		if info := infos[modelID]; info != nil && info.Thinking != nil {
 			clientIDs = append(clientIDs, clientID)
 		}
 	}
@@ -1963,9 +1965,6 @@ func (r *ModelRegistry) GetModelThinkingModes(modelID string) (anyModes, allMode
 	declaredBy := make(map[string]int)
 	for _, clientID := range clientIDs {
 		info := r.clientModelInfos[clientID][modelID]
-		if info.Thinking == nil {
-			continue
-		}
 		seen := make(map[string]bool, len(info.Thinking.Modes))
 		for _, mode := range info.Thinking.Modes {
 			mode = strings.ToLower(strings.TrimSpace(mode))

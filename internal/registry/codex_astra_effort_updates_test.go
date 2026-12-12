@@ -55,4 +55,12 @@ func TestGetModelThinkingModesAcrossClients(t *testing.T) {
 	if _, _, ok = r.GetModelThinkingModes("missing"); ok {
 		t.Fatal("ok = true for an unregistered model")
 	}
+	r.RegisterClient("c-compat", "openai-compatibility", []*ModelInfo{{ID: "plain"}})
+	if _, _, ok = r.GetModelThinkingModes("plain"); ok {
+		t.Fatal("ok = true for a model registered without thinking metadata")
+	}
+	r.RegisterClient("c-compat-m", "openai-compatibility", []*ModelInfo{{ID: "m"}})
+	if _, allModes, _ = r.GetModelThinkingModes("m"); fmt.Sprint(allModes) != "[ultra persistent]" {
+		t.Fatalf("allModes with a client lacking thinking metadata = %v, want [ultra persistent]", allModes)
+	}
 }
