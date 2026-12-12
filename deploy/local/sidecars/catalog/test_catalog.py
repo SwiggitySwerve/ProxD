@@ -13,7 +13,7 @@ import pathlib
 import tempfile
 import threading
 import unittest
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SCRIPT = pathlib.Path(__file__).with_name("proxd-catalog")
 KEY = "test-management-key"
@@ -38,6 +38,7 @@ class FakeProxy:
         self.credentials = credentials
         self.api_call_reply = api_call_reply or {"status_code": 200, "header": {}, "body": json.dumps({"models": MODELS})}
         self.calls = []
+        self.during_api_call = None  # runs once while an api-call is in flight
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -63,6 +64,9 @@ class FakeProxy:
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
                 self._record(body)
                 if self.path == "/v8/management/requests/api-call":
+                    hook, outer.during_api_call = outer.during_api_call, None
+                    if hook:
+                        hook()
                     self._reply(outer.api_call_reply)
                 else:
                     self.send_error(404)
@@ -70,7 +74,7 @@ class FakeProxy:
             def log_message(self, *args):
                 pass
 
-        self.server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.base_url = "http://127.0.0.1:%d" % self.server.server_port
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -191,6 +195,50 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual(catalog.load_account_models(), MODELS)
         proxy.close()
         self.assertEqual(catalog.load_account_models(), MODELS)
+
+    def test_malformed_success_keeps_the_last_account_models(self):
+        for name, body in [("empty object", "{}"), ("null models", '{"models": null}'), ("not an object", "[]")]:
+            with self.subTest(name):
+                proxy, catalog = self.start([credential()])
+                self.assertEqual(catalog.load_account_models(), MODELS)
+                proxy.api_call_reply = {"status_code": 200, "header": {}, "body": body}
+                self.assertEqual(catalog.load_account_models(), MODELS)
+
+    def test_explicitly_empty_models_clear_the_last_account_models(self):
+        proxy, catalog = self.start([credential()])
+        self.assertEqual(catalog.load_account_models(), MODELS)
+        proxy.api_call_reply = {"status_code": 200, "header": {}, "body": '{"models": []}'}
+        self.assertEqual(catalog.load_account_models(), [])
+        proxy.api_call_reply = {"status_code": 429, "header": {}, "body": "{}"}
+        self.assertEqual(catalog.load_account_models(), [])
+
+    def test_failed_fetch_for_another_credential_does_not_reuse_the_last_models(self):
+        proxy, catalog = self.start([credential()])
+        self.assertEqual(catalog.load_account_models(), MODELS)
+        other = credential(name="codex-placeholder-other.json", account_id="acct-placeholder-0002")
+        proxy.credentials = [other]
+        (self.home / "catalog.json").write_text(json.dumps({"credential": other["name"], "management_key_file": str(self.key_file)}))
+        proxy.api_call_reply = {"status_code": 429, "header": {}, "body": "{}"}
+        self.assertEqual(catalog.load_account_models(), [])
+
+    def test_failed_fetch_for_another_account_in_the_same_file_does_not_reuse_the_last_models(self):
+        proxy, catalog = self.start([credential()])
+        self.assertEqual(catalog.load_account_models(), MODELS)
+        proxy.credentials = [credential(account_id="acct-placeholder-0002")]
+        proxy.api_call_reply = {"status_code": 429, "header": {}, "body": "{}"}
+        self.assertEqual(catalog.load_account_models(), [])
+
+    def test_fetch_finishing_after_an_invalidation_does_not_restore_its_models(self):
+        proxy, catalog = self.start([credential()])
+
+        def disable_the_credential_mid_fetch():
+            proxy.credentials = [credential(disabled=True)]
+            self.assertEqual(catalog.load_account_models(), [])
+
+        proxy.during_api_call = disable_the_credential_mid_fetch
+        self.assertEqual(catalog.load_account_models(), MODELS)
+        proxy.close()
+        self.assertEqual(catalog.load_account_models(), [])
 
     def test_unavailable_credential_drops_the_last_account_models(self):
         proxy, catalog = self.start([credential()])
