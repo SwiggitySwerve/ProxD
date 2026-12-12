@@ -578,3 +578,77 @@ Review follow-ups on the same branch:
   `configuration_update` items that switch to Persistent mid-session.
 - When the client catalog's default effort is missing or is a mode, the default falls back to
   the first ordinary level, not the first listed entry.
+
+## Upstream Codex and Claude fix cherry-picks (2026-12-12)
+
+36 more upstream commits from `v8.0.80..v8.1.23` were cherry-picked (`-x`) in upstream order,
+all clean, after a survey of the range for ProxD's deployed Codex and Claude paths:
+
+- `6d703fdf4` fix(codex): sync temp file before close and rename in WriteJSONFileAtomic
+- `7a5dee520` fix(claude): preserve native haiku helpers on custom base URLs
+- `8cab158fe` fix(translator): preserve cache_control on Responses tool outputs for Claude
+- `c71aa824e` fix(claude): preserve adjacent same-response thinking blocks in openai responses
+- `7f22743a0` fix(codex): preserve requested Responses include values by upstream backend
+- `5621004e1` fix(translator): preserve Claude max token finish reason
+- `75d03aea2` fix(thinking): disable invalid Claude budgets
+- `d2b7dbbdb` fix(codex): default missing Claude tool input arguments
+- `f73b8132d` fix(claude): stabilize advisor system prompt placement
+- `335b69879` fix(codex): handle nil auth in websocket streams
+- `d71e9dcd7` fix(auth): recognize codex-acp user agents in Codex SIWC bypass
+- `7ec25aaaf` fix(codex): track streamed message text deltas per output item in Chat Completio
+- `1197f549b` fix(config): preserve explicit false values for pointer-backed bool fields in YA
+- `f35943abc` fix(auth): fix pendingBuf corruption and split-line handling in StreamRewriter
+- `7075ec9ee` fix(translator): handle Claude SSE errors, tool_choice none, and allowed_tools i
+- `46c3467a2` fix(codex): renew websocket read deadline on active heartbeats and new turns
+- `b2e331626` fix(codex): fail over in-stream billing quota errors during bootstrap buffering
+- `dbe641f28` fix(watcher): keep watching config.yaml across atomic rename replacements
+- `e427d6be9` fix(openai): recognize codex client headers for responses terminal events
+- `4fba8f1ad` fix(management): apply per-credential model aliases immediately on field patch
+- `63eb891f5` feat(claude): support configurable cloak entrypoint and system-prompt prefix
+- `e9b7e9acf` fix(claude): preserve and expose OAuth plan tier metadata in v8 credentials
+- `d30609e11` fix(claude): align billing version and User-Agent entrypoint under stabilize-dev
+- `91dedfc5d` fix(claude): allow system role in custom base URL local token counts
+- `fff7817b7` fix(codex): use a modern token estimate for gpt-6 models
+- `63ae1fdcf` fix(openai): normalize non-string error.code in responses websocket error frames
+- `1256eef2e` fix(claude): forward anthropic-ratelimit headers on 429 errors
+- `6a44d386e` fix(claude): send current Claude Code ClientHello with X25519MLKEM768
+- `a5b377eea` fix(claude): label proxy cooldown countdown as retry after
+- `cc4501058` fix(helps): release TransportCache mutex before calling build in Get
+- `cd81979d0` fix(registry): deduplicate per-client model registrations in ModelRegistry
+- `b2e9927fc` fix(codex): complete request header passthrough for HTTP and WebSocket
+- `5bb82b203` fix(util): reconcile shared property constraints across anyOf and oneOf branches
+- `50c994ce1` fix(codex): preserve active websocket turn attempt context on Home stream error
+- `eb589ad97` perf(claude): avoid quadratic root lookups when stripping tool_use provenance fi
+- `a2f218938` fix(translator): resolve unique bare namespaced tool calls in Claude Responses t
+
+Left out on purpose:
+
+- Providers ProxD does not run (Antigravity, Copilot, Gemini, Vertex, Devin, Kimi, xAI, Meta),
+  plugins, Home and Decisions.
+- Cloak-only Claude changes (`0fa60fe5f`, `30828f57b`, `901b3aa6c`, `bb282dba5`, `4264d35a8`):
+  the Claude hub has no cloak config and Claude Code clients pass through.
+- Upstream's conductor, cooldown and selection rewrites (`4957c31ca`, `a44702efb`, `37caab7d7`,
+  `42b13fff4`, `de7e84f79`, `609c7e80e`, `e4c08be1c`, `73bd198bd`): ProxD owns that behaviour
+  (docs/cooldown-redesign).
+- `06c1534ac` (it brings a Gemini test that needs `096f77932`) and `5b857eccb` (it removes
+  GPT-6.1 Terra from the embedded catalog).
+- Picks that a review showed misbehave against ProxD's conductor without further upstream work:
+  - `ab971876b`: a client cancel during an empty-chunk EOF records `empty_stream` and cools a
+    healthy credential (needs the post-bootstrap cancel check from `0956c97c7`).
+  - `4aca8df3d` and `b4247e191`, which builds on it: after a cancel, a confirmed 429 with
+    Retry-After that arrives next is drained unread and never cools the credential.
+  - `f270c7919` and `e740a337a`: websocket overload recovery races pinned continuation replay
+    (502 instead of failover) and reports one credential's Retry-After for the whole pool
+    (needs `df35c451a` and `187dc5e6f`).
+  - `704d76b3b` and its dependents `53e6d28df` and `a48831a90`: native passthrough derives
+    the Claude prompt ID from the first message alone, so separate sessions and credentials
+    with the same opening prompt share a `cc_prompt_id`, and a caller's own prompt ID is
+    overwritten.
+  - `6021aba94` and `883470523`, which needs its helper: atomic Claude saves rename over a
+    symlinked credential file and leave its target stale.
+
+Still to port by hand against ProxD's conductor: `4b6f627dd` (ChatGPT
+`subscription_sharing_usage_limit_exceeded` as a quota 429), `df35c451a` and `187dc5e6f`
+(overload Retry-After and websocket failover), `2d992d12e` (zero-byte Codex refresh failures
+as pre-send), `6065b82d0` (null reasoning effort on Chat Completions) and `e171b9ec8` (disable
+Claude credentials on `account_on_hold`).
