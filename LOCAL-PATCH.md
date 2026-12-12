@@ -568,3 +568,13 @@ Two adaptations, both in the `d059100f2` pick:
   through unchanged when the model declares the `persistent` mode.
 - `internal/registry/model_registry.go` imports `slices`, which upstream's `cloneModelInfo`
   change uses and ProxD's base did not import.
+
+Review follow-ups on the same branch:
+
+- `8ba2b6830` (upstream, clean pick): extracted effort labels are cloned, so websocket
+  sessions that remember per-response efforts no longer pin whole request bodies.
+- The embedded `gpt-6.3-astra` entries carry `support_configuration_update: true` (upstream's
+  omit it). Without it a hub on the embedded fallback catalog strips the
+  `configuration_update` items that switch to Persistent mid-session.
+- When the client catalog's default effort is missing or is a mode, the default falls back to
+  the first ordinary level, not the first listed entry.
