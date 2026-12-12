@@ -167,9 +167,7 @@ refuses an image that is not present locally. No step is done by hand:
   terminal, T3 or a Claude session dies, which matters because `proxd-claude` carries the
   operator's own Claude sessions. Run inside a service already (a `systemd-run` of your
   own), it does not nest. Only one run at a time (a lock under `roll-all/`).
-- **Nightly windows.** It refuses to start from 01:00 to 04:00, 04:20 to 07:00 and 12:20
-  to 13:00 UTC, or less than `WINDOW_MARGIN_MIN` (20) minutes before one, and it stops
-  before the next hub if one comes up during the run.
+- **No time-of-day window.** It starts whenever the operator runs it.
 - **Quiet moments.** It restarts a hub only when none of `proxd-recovery-check`,
   `proxd-rerank`, `prox-auth-janitor` and `proxd-claude-ua-sync` (which can itself restart
   `proxd-claude`) fires in the next 120 s or fired in the last 60 s, and none of their
@@ -229,7 +227,7 @@ The previous image is the quadlet's `Image=` line, not what podman reports for t
 container, which can be an older alias of the same image (`localhost/cli-proxy-api:*`).
 Without `--approved` a live target is refused. If the health check fails the script exits
 non-zero and prints the rollback command; it does not roll back by itself (`roll-all.sh`
-does). `roll.sh` alone has none of the unit, window or timer checks above.
+does). `roll.sh` alone has none of the unit or timer checks above.
 
 ## Tests
 
@@ -239,7 +237,7 @@ lists, then runs `go vet` and `go test`.
 `deploy/local/bin/roll.test.sh` checks `roll.sh` and `roll-all.sh` with fake quadlets
 (`LIVE_UNIT_DIR`), a temp data dir (`LIVE_DATA_ROOT`), a pinned clock and stubbed
 `systemctl`, `systemd-run`, `podman`, `curl` and `sleep` on `PATH`, so it touches nothing
-live. It covers the dry runs, the windows, the timer logic, the subscription check under
+live. It covers the dry runs, starting at any time of day, the timer logic, the subscription check under
 `pipefail`, and stop-on-failure with rollback. It runs in about two seconds.
 
 ## Rule: never copy live auth
