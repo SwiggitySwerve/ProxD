@@ -3127,6 +3127,9 @@
       "supportedOutputModalities": [
         "text"
       ],
+      "native_capabilities": {
+        "web_search": true
+      },
       "support_configuration_update": true
     },
     {
@@ -3611,6 +3614,9 @@
       "supportedOutputModalities": [
         "text"
       ],
+      "native_capabilities": {
+        "web_search": true
+      },
       "support_configuration_update": true
     },
     {
@@ -4095,6 +4101,9 @@
       "supportedOutputModalities": [
         "text"
       ],
+      "native_capabilities": {
+        "web_search": true
+      },
       "support_configuration_update": true
     },
     {

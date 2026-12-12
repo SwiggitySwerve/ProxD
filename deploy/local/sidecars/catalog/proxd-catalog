@@ -101,50 +101,62 @@ def management(method: str, path: str, body=None):
 
 
 # The last account model list fetched, tagged with the (credential, account) it came from. A failed
-# fetch for the same identity reuses it so the served catalog keeps account-derived capabilities
-# (effort updates, speed tiers) instead of silently losing them. Requests run on threads, so the
-# generation stops a slow fetch that began before an invalidation from restoring stale data.
+# fetch for the same credential reuses it so the served catalog keeps account-derived capabilities
+# (effort updates, speed tiers) instead of silently losing them. Requests run on threads; the
+# generation changes only when the list is cleared, so a fetch begun before a clear cannot restore it.
 _account_cache_lock = threading.Lock()
 _account_cache: tuple = (None, [])
 _account_cache_generation = 0
 
 
-def _cached_account_models(identity) -> list:
-    """The cached list when it belongs to identity, or to whatever was last seen when identity is unknown."""
+def _cached_account_models(name, account_id=None) -> list:
+    """The cached list when it came from credential name (and account_id, when known)."""
     with _account_cache_lock:
         cached_identity, models = _account_cache
-    return models if identity is None or identity == cached_identity else []
+    if cached_identity is None or cached_identity[0] != name:
+        return []
+    if account_id is not None and cached_identity[1] != account_id:
+        return []
+    return models
+
+
+def _forget_account_models(unless_name=None, unless_account_id=None) -> None:
+    """Clear the cache and stop in-flight fetches storing theirs.
+
+    With unless_name, only when a cached list exists and came from another credential or account.
+    """
+    global _account_cache, _account_cache_generation
+    with _account_cache_lock:
+        cached_identity = _account_cache[0]
+        if unless_name is not None and (cached_identity is None or (
+                cached_identity[0] == unless_name and unless_account_id in (None, cached_identity[1]))):
+            return
+        _account_cache = (None, [])
+        _account_cache_generation += 1
 
 
 def _store_account_models(identity, models: list, generation: int) -> None:
-    global _account_cache, _account_cache_generation
+    global _account_cache
     with _account_cache_lock:
         if generation == _account_cache_generation:
             _account_cache = (identity, models)
-            _account_cache_generation += 1
-
-
-def _forget_account_models() -> None:
-    global _account_cache, _account_cache_generation
-    with _account_cache_lock:
-        _account_cache = (None, [])
-        _account_cache_generation += 1
 
 
 def load_account_models() -> list:
     """Live Codex catalog for the ultrafast account, fetched through the proxy.
 
     Empty when the credential is unusable. When the fetch itself fails or its reply is malformed,
-    the last list fetched for the same credential and account.
+    the last list fetched for the same credential (and account, when the proxy could tell us it).
     """
     with _account_cache_lock:
         generation = _account_cache_generation
-    identity = None
+    name = account_id = None
     try:
         name = load_config().get("credential")
         if not name:
             _forget_account_models()
             return []
+        _forget_account_models(unless_name=name)
         cred = next((c for c in management("GET", "/credentials")["files"]
                      if c.get("name") == name and c.get("provider") == "codex"), None)
         if cred is None or cred.get("disabled") or not cred.get("auth_index"):
@@ -154,7 +166,7 @@ def load_account_models() -> list:
         if not account_id:
             _forget_account_models()
             return []
-        identity = (name, account_id)
+        _forget_account_models(unless_name=name, unless_account_id=account_id)
         reply = management("POST", "/requests/api-call", {
             "auth_index": cred["auth_index"],
             "method": "GET",
@@ -167,15 +179,15 @@ def load_account_models() -> list:
             },
         })
         if reply.get("status_code") != 200:
-            return _cached_account_models(identity)
+            return _cached_account_models(name, account_id)
         body = json.loads(reply["body"])
     except (OSError, ValueError, KeyError, StopIteration, urllib.error.URLError):
-        return _cached_account_models(identity)
+        return _cached_account_models(name, account_id)
     models = body.get("models") if isinstance(body, dict) else None
     if not isinstance(models, list):
-        return _cached_account_models(identity)
+        return _cached_account_models(name, account_id)
     listed = [model for model in models if isinstance(model, dict) and model.get("slug")]
-    _store_account_models(identity, listed, generation)
+    _store_account_models((name, account_id), listed, generation)
     return listed
 
 

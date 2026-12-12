@@ -240,6 +240,35 @@ class CatalogTest(unittest.TestCase):
         proxy.close()
         self.assertEqual(catalog.load_account_models(), [])
 
+    def test_unreachable_proxy_after_a_credential_switch_does_not_reuse_the_last_models(self):
+        proxy, catalog = self.start([credential()])
+        self.assertEqual(catalog.load_account_models(), MODELS)
+        (self.home / "catalog.json").write_text(json.dumps({"credential": "codex-placeholder-other.json", "management_key_file": str(self.key_file)}))
+        proxy.close()
+        self.assertEqual(catalog.load_account_models(), [])
+
+    def test_account_change_drops_the_last_models_even_if_the_proxy_then_fails(self):
+        proxy, catalog = self.start([credential()])
+        self.assertEqual(catalog.load_account_models(), MODELS)
+        proxy.credentials = [credential(account_id="acct-placeholder-0002")]
+        proxy.api_call_reply = {"status_code": 429, "header": {}, "body": "{}"}
+        self.assertEqual(catalog.load_account_models(), [])
+        proxy.close()
+        self.assertEqual(catalog.load_account_models(), [])
+
+    def test_overlapping_fetches_keep_the_newest_reply(self):
+        proxy, catalog = self.start([credential()])
+        newer = [{"slug": "gpt-10", "visibility": "list"}]
+
+        def fetch_again_then_change_the_reply():
+            self.assertEqual(catalog.load_account_models(), MODELS)
+            proxy.api_call_reply = {"status_code": 200, "header": {}, "body": json.dumps({"models": newer})}
+
+        proxy.during_api_call = fetch_again_then_change_the_reply
+        self.assertEqual(catalog.load_account_models(), newer)
+        proxy.api_call_reply = {"status_code": 429, "header": {}, "body": "{}"}
+        self.assertEqual(catalog.load_account_models(), newer)
+
     def test_unavailable_credential_drops_the_last_account_models(self):
         proxy, catalog = self.start([credential()])
         self.assertEqual(catalog.load_account_models(), MODELS)
