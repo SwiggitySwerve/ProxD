@@ -591,10 +591,17 @@ Review follow-ups on the same branch:
   When an account fetch fails or returns a malformed body, the sidecar reuses the last account
   list it fetched for the same credential and account, so a refresh never serves the catalog
   without that capability once it has been seen. If the proxy cannot even list credentials,
-  the list is reused only for the credential it came from. An explicitly empty list, an
-  unusable credential or a different credential or account clears it. Cache writes are ordered
-  by when their request started, so an older request can neither restore a cleared list nor
-  replace or clear a newer one.
+  the list is reused only for the credential it came from. A list with entries but no usable
+  model also keeps it. An explicitly empty list, an unusable credential or a different
+  credential or account clears it. Every cache write, including a request recording which
+  credential and account it saw, is ordered by when its request started, so an older request
+  can neither restore a cleared list, land a reply for another account, nor replace or clear a
+  newer one.
+- Size: Codex clients before 0.177 refuse a model list over 1 MiB (0.177.3 accepts more). The
+  `gpt-6.3-astra` template adds about 84 KB. The Codex hub registers only Codex models, and
+  the Codex Pro list built from the embedded templates is 958,869 bytes for Codex 0.162; a test
+  keeps it under 1 MiB. A hub that also registered Claude and Gemini models would exceed it
+  for those clients, as `main` already does once xAI, Kimi or Meta models are added.
 - Not handled: a catalog giving a mode-capable model only levels below `xhigh` (for example
   `levels: [medium]` with both modes). Codex 0.177.3 would then resolve Ultra's multi-agent
   effort to `persistent`, which the hub rejects. No listed model has that shape (both Astra

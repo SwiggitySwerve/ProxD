@@ -337,6 +337,27 @@ class CatalogTest(unittest.TestCase):
         proxy.api_call_reply = {"status_code": 429, "header": {}, "body": "{}"}
         self.assertEqual(catalog.load_account_models(), MODELS)
 
+    def test_an_older_reply_for_another_account_does_not_land_after_the_switch(self):
+        proxy, catalog = self.start([credential()])
+        held = Gate(models_reply(MODELS))
+        replies = [held]
+        proxy.api_call_reply = lambda: replies.pop(0)() if replies else {"status_code": 429, "header": {}, "body": "{}"}
+        older = Fetch(catalog, held)
+        proxy.credentials = [credential(account_id="acct-placeholder-0002")]
+        self.assertEqual(catalog.load_account_models(), [])
+        older.release()
+        self.assertEqual(older.result(), MODELS)
+        proxy.close()
+        self.assertEqual(catalog.load_account_models(), [])
+
+    def test_a_list_with_no_usable_models_keeps_the_last_account_models(self):
+        proxy, catalog = self.start([credential()])
+        self.assertEqual(catalog.load_account_models(), MODELS)
+        proxy.api_call_reply = {"status_code": 200, "header": {}, "body": json.dumps({"models": [None, {}]})}
+        self.assertEqual(catalog.load_account_models(), MODELS)
+        proxy.api_call_reply = {"status_code": 429, "header": {}, "body": "{}"}
+        self.assertEqual(catalog.load_account_models(), MODELS)
+
     def test_unavailable_credential_drops_the_last_account_models(self):
         proxy, catalog = self.start([credential()])
         self.assertEqual(catalog.load_account_models(), MODELS)
