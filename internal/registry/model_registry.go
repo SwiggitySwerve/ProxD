@@ -6,6 +6,7 @@ package registry
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -157,6 +158,8 @@ type ThinkingSupport struct {
 	// Levels defines discrete reasoning effort levels (e.g., "low", "medium", "high").
 	// When set, the model uses level-based reasoning instead of token budgets.
 	Levels []string `json:"levels,omitempty" yaml:"levels,omitempty"`
+	// Modes declares client work modes, not ordered reasoning effort levels.
+	Modes []string `json:"modes,omitempty" yaml:"modes,omitempty"`
 }
 
 // ModelRegistration tracks a model's availability
@@ -883,9 +886,8 @@ func cloneModelInfo(model *ModelInfo) *ModelInfo {
 	}
 	if model.Thinking != nil {
 		copyThinking := *model.Thinking
-		if len(model.Thinking.Levels) > 0 {
-			copyThinking.Levels = append([]string(nil), model.Thinking.Levels...)
-		}
+		copyThinking.Levels = slices.Clone(model.Thinking.Levels)
+		copyThinking.Modes = slices.Clone(model.Thinking.Modes)
 		copyModel.Thinking = &copyThinking
 	}
 	if model.Config != nil {
@@ -1967,6 +1969,48 @@ func (r *ModelRegistry) GetModelInfo(modelID, provider string) *ModelInfo {
 		return cloneModelInfo(reg.Info)
 	}
 	return nil
+}
+
+// GetModelThinkingModes reports the thinking modes declared by the clients that registered
+// modelID with thinking metadata: anyModes holds those at least one declares and allModes those
+// every one declares, each in first-seen order over sorted client IDs. Clients registering the
+// model without thinking metadata declare nothing either way. ok is false when no client
+// registered it with thinking metadata.
+func (r *ModelRegistry) GetModelThinkingModes(modelID string) (anyModes, allModes []string, ok bool) {
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
+	clientIDs := make([]string, 0, len(r.clientModelInfos))
+	for clientID, infos := range r.clientModelInfos {
+		if info := infos[modelID]; info != nil && info.Thinking != nil {
+			clientIDs = append(clientIDs, clientID)
+		}
+	}
+	if len(clientIDs) == 0 {
+		return nil, nil, false
+	}
+	sort.Strings(clientIDs)
+	declaredBy := make(map[string]int)
+	for _, clientID := range clientIDs {
+		info := r.clientModelInfos[clientID][modelID]
+		seen := make(map[string]bool, len(info.Thinking.Modes))
+		for _, mode := range info.Thinking.Modes {
+			mode = strings.ToLower(strings.TrimSpace(mode))
+			if mode == "" || seen[mode] {
+				continue
+			}
+			seen[mode] = true
+			if declaredBy[mode] == 0 {
+				anyModes = append(anyModes, mode)
+			}
+			declaredBy[mode]++
+		}
+	}
+	for _, mode := range anyModes {
+		if declaredBy[mode] == len(clientIDs) {
+			allModes = append(allModes, mode)
+		}
+	}
+	return anyModes, allModes, true
 }
 
 // convertModelToMap converts ModelInfo to the appropriate format for different handler types

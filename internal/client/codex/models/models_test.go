@@ -3,6 +3,7 @@ package models
 import (
 	"bytes"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/MoeForge/moego/json"
@@ -301,6 +302,53 @@ func TestCodexClientModelsResponse_ClaudeSearchToolNeedsCapability(t *testing.T)
 		"claude-unknown-route":  false,
 		"claude-on-antigravity": false,
 	})
+}
+
+func TestCodexClientModes(t *testing.T) {
+	for _, tc := range []struct {
+		name, id, version string
+		thinking          *registry.ThinkingSupport
+		want              []string
+	}{
+		{"Astra", "gpt-6.3-astra", "0.177.1", nil, []string{"ultra", "persistent"}},
+		{"before persistent budgets", "gpt-6.3-astra", "0.176.0", nil, []string{"ultra"}},
+		{"legacy", "gpt-6.3-astra", "0.143.9", nil, nil},
+		{"ultra only", "gpt-6.2-astra", "0.177.1", nil, []string{"ultra"}},
+		{"fallback template", "no-declared-modes", "0.177.1", nil, nil},
+		{"explicit levels", "gpt-6.3-astra", "0.177.1", &registry.ThinkingSupport{Levels: []string{"medium"}}, nil},
+		{"explicit modes", "gpt-6.3-astra", "0.177.1", &registry.ThinkingSupport{Levels: []string{"medium"}, Modes: []string{"persistent", "unknown", "persistent"}}, []string{"persistent"}},
+		{"compact fallback", "custom-mode-test", "0.177.1", &registry.ThinkingSupport{Levels: []string{"high"}, Modes: []string{"ultra", "persistent"}}, []string{"ultra"}},
+		{"missing persistent metadata", "gpt-6.2-astra", "0.177.1", &registry.ThinkingSupport{Levels: []string{"high"}, Modes: []string{"persistent"}}, nil},
+		{"instructions without budget", "gpt-6.1-sol", "0.177.1", &registry.ThinkingSupport{Levels: []string{"high"}, Modes: []string{"persistent"}}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := map[string]any{"id": tc.id}
+			if tc.thinking != nil {
+				model["thinking"] = tc.thinking
+			}
+			resp := BuildResponseForClient([]map[string]any{model}, nil, false, tc.version)
+			entry := resp["models"].([]map[string]any)[0]
+			var modes []string
+			for _, value := range entry["supported_reasoning_levels"].([]any) {
+				effort := value.(map[string]any)["effort"].(string)
+				switch effort {
+				case "ultra", "persistent":
+					modes = append(modes, effort)
+				case "unknown", "disabled":
+					t.Fatalf("unexpected picker effort %q", effort)
+				}
+			}
+			if !slices.Equal(modes, tc.want) || slices.Contains(modes, stringModelValue(entry, "default_reasoning_level")) {
+				t.Fatalf("modes = %v, want %v, default = %v", modes, tc.want, entry["default_reasoning_level"])
+			}
+			if slices.Contains(modes, "persistent") {
+				messages := entry["model_messages"].(map[string]any)
+				if stringModelValue(messages, "persistent_instructions") == "" || messages["persistent_turn_budget"] == nil {
+					t.Fatal("missing persistent template metadata")
+				}
+			}
+		})
+	}
 }
 
 func TestCodexClientModelsResponse_PreservesUltraReasoningEffort(t *testing.T) {
@@ -686,6 +734,82 @@ func TestSanitizeCodexClientReasoningMetadataPreservesEmptyArray(t *testing.T) {
 				t.Fatalf("model metadata JSON = %s, want %s", got, want)
 			}
 		})
+	}
+}
+
+func TestSanitizeCodexClientReasoningMetadataNeverDefaultsToAMode(t *testing.T) {
+	persistentMessages := map[string]any{
+		"persistent_instructions": "keep going",
+		"persistent_turn_budget":  map[string]any{"budget_seconds": 86400},
+	}
+	tests := []struct {
+		name        string
+		levels      []any
+		defaultIn   string
+		wantDefault string
+	}{
+		{
+			name:        "persistent listed first and named default",
+			levels:      []any{map[string]any{"effort": "persistent"}, map[string]any{"effort": "medium"}},
+			defaultIn:   "persistent",
+			wantDefault: "medium",
+		},
+		{
+			name:        "ultra listed first and named default",
+			levels:      []any{map[string]any{"effort": "ultra"}, map[string]any{"effort": "high"}},
+			defaultIn:   "ultra",
+			wantDefault: "high",
+		},
+		{
+			name:        "unknown default with a mode listed first",
+			levels:      []any{map[string]any{"effort": "persistent"}, map[string]any{"effort": "low"}, map[string]any{"effort": "max"}},
+			defaultIn:   "unknown",
+			wantDefault: "low",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			entry := map[string]any{
+				"supported_reasoning_levels": tt.levels,
+				"default_reasoning_level":    tt.defaultIn,
+				"model_messages":             persistentMessages,
+			}
+			sanitizeCodexClientReasoningMetadata(entry, "0.177.3")
+			if got := stringModelValue(entry, "default_reasoning_level"); got != tt.wantDefault {
+				t.Fatalf("default_reasoning_level = %q, want %q", got, tt.wantDefault)
+			}
+		})
+	}
+}
+
+func TestSanitizeCodexClientReasoningMetadataModesOnlyHasNoDefault(t *testing.T) {
+	entry := map[string]any{
+		"supported_reasoning_levels": []any{map[string]any{"effort": "ultra"}, map[string]any{"effort": "persistent"}},
+		"default_reasoning_level":    "ultra",
+		"model_messages": map[string]any{
+			"persistent_instructions": "keep going",
+			"persistent_turn_budget":  map[string]any{"budget_seconds": 86400},
+		},
+	}
+	sanitizeCodexClientReasoningMetadata(entry, "0.177.3")
+	if got, ok := entry["default_reasoning_level"]; ok {
+		t.Fatalf("default_reasoning_level = %v, want no default when only modes are listed", got)
+	}
+}
+
+func TestCodexClientModelsResponse_ChatThinkingStaysHidden(t *testing.T) {
+	resp := BuildResponseForClient([]map[string]any{{
+		"id": "gpt-6-chat-thinking",
+	}}, nil, false, "")
+	models, ok := resp["models"].([]map[string]any)
+	if !ok || len(models) != 1 {
+		t.Fatalf("models = %#v, want one model", resp["models"])
+	}
+	if got := stringModelValue(models[0], "visibility"); got != "hide" {
+		t.Fatalf("visibility = %q, want hide", got)
+	}
+	if got, _ := models[0]["supported_in_api"].(bool); got {
+		t.Fatalf("supported_in_api = true, want false")
 	}
 }
 
@@ -2043,5 +2167,296 @@ func TestCodexClientModelsResponse_FallbackFiltersAudioFromDefaultTemplate(t *te
 	}
 	if cmp, okCmp := compareDottedVersions(stringModelValue(models[0], "minimal_client_version"), "0.153.4"); !okCmp || cmp > 0 {
 		t.Fatalf("fallback minimal_client_version = %q must remain compatible with older client 0.153.4", models[0]["minimal_client_version"])
+	}
+}
+
+func TestCodexClientModelsResponse_NamedTemplateFiltersUnsupportedModalities(t *testing.T) {
+	_, revision := registry.GetCodexClientModelsSnapshot()
+	codexClientModelTemplatesMu.Lock()
+	previousLoaded := codexClientModelTemplatesLoaded
+	previousRevision := codexClientModelTemplatesRevision
+	previousTemplates := codexClientModelTemplates
+	previousDefault := codexClientDefaultTemplate
+	previousErr := codexClientModelTemplatesErr
+	codexClientModelTemplatesLoaded = false
+	codexClientModelTemplatesMu.Unlock()
+	t.Cleanup(func() {
+		codexClientModelTemplatesMu.Lock()
+		codexClientModelTemplatesLoaded = previousLoaded
+		codexClientModelTemplatesRevision = previousRevision
+		codexClientModelTemplates = previousTemplates
+		codexClientDefaultTemplate = previousDefault
+		codexClientModelTemplatesErr = previousErr
+		codexClientModelTemplatesMu.Unlock()
+	})
+
+	snapshot := []byte(`{"models":[{
+		"slug":"gpt-5.5",
+		"display_name":"GPT-5.5",
+		"description":"Default template.",
+		"minimal_client_version":"0.124.0",
+		"visibility":"list",
+		"context_window":272000,
+		"priority":1,
+		"default_reasoning_level":"low",
+		"supported_reasoning_levels":[{"effort":"low","description":"Fast"}],
+		"input_modalities":["text","image"],
+		"supports_image_detail_original":true
+	},{
+		"slug":"audio-vision-model",
+		"display_name":"Audio Vision",
+		"description":"Named template that lists audio.",
+		"minimal_client_version":"0.124.0",
+		"visibility":"list",
+		"context_window":272000,
+		"priority":2,
+		"default_reasoning_level":"low",
+		"supported_reasoning_levels":[{"effort":"low","description":"Fast"}],
+		"input_modalities":["text","image","audio"],
+		"supports_image_detail_original":true
+	},{
+		"slug":"audio-text-model",
+		"display_name":"Audio Text",
+		"description":"Named template that lists audio without image.",
+		"minimal_client_version":"0.124.0",
+		"visibility":"list",
+		"context_window":272000,
+		"priority":3,
+		"default_reasoning_level":"low",
+		"supported_reasoning_levels":[{"effort":"low","description":"Fast"}],
+		"input_modalities":["text","audio"],
+		"supports_image_detail_original":true
+	},{
+		"slug":"audio-only-model",
+		"display_name":"Audio Only",
+		"description":"Named template that lists only unsupported modalities.",
+		"minimal_client_version":"0.124.0",
+		"visibility":"list",
+		"context_window":272000,
+		"priority":4,
+		"default_reasoning_level":"low",
+		"supported_reasoning_levels":[{"effort":"low","description":"Fast"}],
+		"input_modalities":["audio"],
+		"supports_image_detail_original":true
+	}]}`)
+	if _, _, errLoad := loadCodexClientModelTemplatesSnapshot(snapshot, revision); errLoad != nil {
+		t.Fatalf("loadCodexClientModelTemplatesSnapshot: %v", errLoad)
+	}
+
+	resp := BuildResponseForClient([]map[string]any{
+		{"id": "audio-vision-model"},
+		{"id": "audio-text-model"},
+		{"id": "audio-only-model"},
+	}, func(string) []string { return []string{"codex"} }, false, "0.167.1")
+	models, ok := resp["models"].([]map[string]any)
+	if !ok || len(models) != 3 {
+		t.Fatalf("models = %#v, want 3 entries", resp["models"])
+	}
+	bySlug := make(map[string]map[string]any, len(models))
+	for _, entry := range models {
+		bySlug[stringModelValue(entry, "slug")] = entry
+	}
+
+	vision := bySlug["audio-vision-model"]
+	mods, okMods := vision["input_modalities"].([]any)
+	if !okMods || len(mods) != 2 || mods[0] != "text" || mods[1] != "image" {
+		t.Fatalf("audio-vision-model input_modalities = %#v, want [text image]", vision["input_modalities"])
+	}
+	if vision["supports_image_detail_original"] != true {
+		t.Fatalf("audio-vision-model supports_image_detail_original = %#v, want true", vision["supports_image_detail_original"])
+	}
+
+	textOnly := bySlug["audio-text-model"]
+	mods, okMods = textOnly["input_modalities"].([]any)
+	if !okMods || len(mods) != 1 || mods[0] != "text" {
+		t.Fatalf("audio-text-model input_modalities = %#v, want [text]", textOnly["input_modalities"])
+	}
+	if _, present := textOnly["supports_image_detail_original"]; present {
+		t.Fatalf("audio-text-model supports_image_detail_original = %#v, want absent", textOnly["supports_image_detail_original"])
+	}
+
+	audioOnly := bySlug["audio-only-model"]
+	mods, okMods = audioOnly["input_modalities"].([]any)
+	if !okMods || len(mods) != 0 {
+		t.Fatalf("audio-only-model input_modalities = %#v, want []", audioOnly["input_modalities"])
+	}
+	if _, present := audioOnly["supports_image_detail_original"]; present {
+		t.Fatalf("audio-only-model supports_image_detail_original = %#v, want absent", audioOnly["supports_image_detail_original"])
+	}
+}
+
+func TestCodexClientModelsResponse_EmbeddedGPT62SolAndGPT55OmitAudio(t *testing.T) {
+	resp := BuildResponseForClient([]map[string]any{
+		{"id": "gpt-6.2-sol"},
+		{"id": "gpt-5.5"},
+	}, func(string) []string { return []string{"codex"} }, false, "0.167.1")
+	models, ok := resp["models"].([]map[string]any)
+	if !ok || len(models) != 2 {
+		t.Fatalf("models = %#v, want 2 entries", resp["models"])
+	}
+	bySlug := make(map[string]map[string]any, len(models))
+	for _, entry := range models {
+		bySlug[stringModelValue(entry, "slug")] = entry
+	}
+	for _, slug := range []string{"gpt-6.2-sol", "gpt-5.5"} {
+		entry, exists := bySlug[slug]
+		if !exists {
+			t.Fatalf("missing %s entry", slug)
+		}
+		mods, okMods := entry["input_modalities"].([]any)
+		if !okMods || len(mods) != 2 || mods[0] != "text" || mods[1] != "image" {
+			t.Fatalf("%s input_modalities = %#v, want [text image]", slug, entry["input_modalities"])
+		}
+		if entry["supports_image_detail_original"] != true {
+			t.Fatalf("%s supports_image_detail_original = %#v, want true", slug, entry["supports_image_detail_original"])
+		}
+	}
+}
+
+// Codex clients before 0.177 refuse a model list over 1 MiB. The Codex hub registers only Codex
+// models, and the embedded templates for a Codex Pro account must stay under that limit for them.
+func TestCodexClientModelsResponse_CodexProListFitsOlderClientLimit(t *testing.T) {
+	const olderClientLimit = 1 << 20
+	modelRegistry := registry.GetGlobalRegistry()
+	clientID := "codex-pro-size-limit-test-client"
+	codexPro := registry.GetCodexProModels()
+	modelRegistry.RegisterClient(clientID, "codex", codexPro)
+	t.Cleanup(func() { modelRegistry.UnregisterClient(clientID) })
+
+	wanted := make(map[string]struct{}, len(codexPro))
+	for _, model := range codexPro {
+		wanted[model.ID] = struct{}{}
+	}
+	var available []map[string]any
+	for _, model := range modelRegistry.GetAvailableModels("openai") {
+		if _, ok := wanted[stringModelValue(model, "id")]; ok {
+			available = append(available, model)
+		}
+	}
+	if len(available) != len(wanted) {
+		t.Fatalf("available Codex Pro models = %d, want %d", len(available), len(wanted))
+	}
+
+	for _, clientVersion := range []string{"0.162.0", "0.176.0"} {
+		body, err := MarshalCompact(BuildResponseForClient(available, modelRegistry.GetModelProviders, false, clientVersion))
+		if err != nil {
+			t.Fatalf("marshal for %s: %v", clientVersion, err)
+		}
+		if len(body) > olderClientLimit {
+			t.Fatalf("Codex Pro model list for client %s is %d bytes, over the %d byte limit", clientVersion, len(body), olderClientLimit)
+		}
+	}
+}
+
+// With a credential lacking modes (Free) and one declaring them (Pro), the offered modes must not
+// depend on which credential registered last: Ultra stays, Persistent needs every credential.
+func TestCodexClientModelsResponse_ModesDoNotDependOnRegistrationOrder(t *testing.T) {
+	free := &registry.ThinkingSupport{Levels: []string{"low", "medium", "high", "xhigh", "max"}}
+	pro := &registry.ThinkingSupport{Levels: []string{"low", "medium", "high", "xhigh", "max"}, Modes: []string{"ultra", "persistent"}}
+	efforts := func(t *testing.T, modelID string, order ...*registry.ThinkingSupport) []string {
+		t.Helper()
+		modelRegistry := registry.GetGlobalRegistry()
+		for i, thinking := range order {
+			clientID := fmt.Sprintf("%s-client-%d", modelID, i)
+			modelRegistry.RegisterClient(clientID, "codex", []*registry.ModelInfo{{
+				ID:              modelID,
+				MetadataModelID: "gpt-6.3-astra",
+				DisplayName:     "Modes order test",
+				Thinking:        thinking,
+			}})
+			t.Cleanup(func() { modelRegistry.UnregisterClient(clientID) })
+		}
+		var available []map[string]any
+		for _, model := range modelRegistry.GetAvailableModels("openai") {
+			if stringModelValue(model, "id") == modelID {
+				available = append(available, model)
+			}
+		}
+		models, _ := BuildResponseForClient(available, modelRegistry.GetModelProviders, false, "0.177.3")["models"].([]map[string]any)
+		for _, model := range models {
+			if stringModelValue(model, "slug") != modelID {
+				continue
+			}
+			var got []string
+			for _, level := range model["supported_reasoning_levels"].([]any) {
+				got = append(got, stringModelValue(level.(map[string]any), "effort"))
+			}
+			return got
+		}
+		t.Fatalf("%s missing from the response", modelID)
+		return nil
+	}
+	for _, tc := range []struct {
+		modelID string
+		order   []*registry.ThinkingSupport
+	}{
+		{"modes-order-pro-then-free", []*registry.ThinkingSupport{pro, free}},
+		{"modes-order-free-then-pro", []*registry.ThinkingSupport{free, pro}},
+	} {
+		t.Run(tc.modelID, func(t *testing.T) {
+			got := efforts(t, tc.modelID, tc.order...)
+			if !slices.Contains(got, "ultra") || slices.Contains(got, "persistent") {
+				t.Fatalf("efforts = %v, want ultra and no persistent", got)
+			}
+		})
+	}
+	t.Run("pro only", func(t *testing.T) {
+		got := efforts(t, "modes-order-pro-only", pro)
+		if !slices.Contains(got, "ultra") || !slices.Contains(got, "persistent") {
+			t.Fatalf("efforts = %v, want ultra and persistent", got)
+		}
+	})
+}
+
+// Credentials with explicit thinking configuration follow the same mode policy, and removing the
+// only credential that declares Persistent stops offering it.
+func TestCodexClientModelsResponse_ExplicitThinkingModesDoNotDependOnRegistrationOrder(t *testing.T) {
+	levels := []string{"low", "medium", "high", "xhigh", "max"}
+	plain := &registry.ThinkingSupport{Levels: levels}
+	capable := &registry.ThinkingSupport{Levels: levels, Modes: []string{"ultra", "persistent"}}
+	modelRegistry := registry.GetGlobalRegistry()
+	register := func(clientID, modelID string, thinking *registry.ThinkingSupport) {
+		modelRegistry.RegisterClient(clientID, "codex", []*registry.ModelInfo{{
+			ID: modelID, MetadataModelID: "gpt-6.3-astra", DisplayName: "Explicit modes test",
+			Thinking: thinking, ExplicitThinking: true,
+		}})
+		t.Cleanup(func() { modelRegistry.UnregisterClient(clientID) })
+	}
+	efforts := func(modelID string) []string {
+		var available []map[string]any
+		for _, model := range modelRegistry.GetAvailableModels("openai") {
+			if stringModelValue(model, "id") == modelID {
+				available = append(available, model)
+			}
+		}
+		models, _ := BuildResponseForClient(available, modelRegistry.GetModelProviders, false, "0.177.3")["models"].([]map[string]any)
+		for _, model := range models {
+			if stringModelValue(model, "slug") == modelID {
+				var got []string
+				for _, level := range model["supported_reasoning_levels"].([]any) {
+					got = append(got, stringModelValue(level.(map[string]any), "effort"))
+				}
+				return got
+			}
+		}
+		t.Fatalf("%s missing from the response", modelID)
+		return nil
+	}
+
+	register("explicit-a-plain", "explicit-modes-capable-last", plain)
+	register("explicit-b-capable", "explicit-modes-capable-last", capable)
+	register("explicit-c-capable", "explicit-modes-capable-first", capable)
+	register("explicit-d-plain", "explicit-modes-capable-first", plain)
+	for _, modelID := range []string{"explicit-modes-capable-last", "explicit-modes-capable-first"} {
+		if got := efforts(modelID); !slices.Contains(got, "ultra") || slices.Contains(got, "persistent") {
+			t.Fatalf("%s efforts = %v, want ultra and no persistent", modelID, got)
+		}
+	}
+
+	register("explicit-e-capable", "explicit-modes-after-removal", capable)
+	register("explicit-f-plain", "explicit-modes-after-removal", plain)
+	modelRegistry.UnregisterClient("explicit-e-capable")
+	if got := efforts("explicit-modes-after-removal"); slices.Contains(got, "ultra") || slices.Contains(got, "persistent") {
+		t.Fatalf("efforts after the capable credential left = %v, want no modes", got)
 	}
 }

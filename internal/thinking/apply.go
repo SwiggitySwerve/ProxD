@@ -820,7 +820,7 @@ func reasoningEffortFromConfig(config ThinkingConfig) string {
 	case ModeAuto:
 		return string(LevelAuto)
 	case ModeLevel:
-		return strings.ToLower(strings.TrimSpace(string(config.Level)))
+		return strings.Clone(strings.ToLower(strings.TrimSpace(string(config.Level))))
 	case ModeBudget:
 		level, ok := ConvertBudgetToLevel(config.Budget)
 		if !ok {
@@ -1071,13 +1071,24 @@ func extractCodexConfigFromGetter(get func(string) ojson.Result) ThinkingConfig 
 }
 
 func extractCodexUsageConfig(body []byte) ThinkingConfig {
+	config, _ := codexUsageConfigWithSource(body)
+	return config
+}
+
+// ExtractCodexUsageEffort distinguishes a persistent update from the request baseline.
+func ExtractCodexUsageEffort(body []byte) (effort string, updated bool) {
+	config, updated := codexUsageConfigWithSource(body)
+	return reasoningEffortFromConfig(config), updated
+}
+
+func codexUsageConfigWithSource(body []byte) (ThinkingConfig, bool) {
 	if len(body) == 0 || !ojson.ValidBytes(body) {
-		return ThinkingConfig{}
+		return ThinkingConfig{}, false
 	}
 	if config := extractConfigurationUpdateConfig(body); hasThinkingConfig(config) {
-		return config
+		return config, true
 	}
-	return extractCodexConfig(body)
+	return extractCodexConfig(body), false
 }
 
 func extractCodexUsageConfigDoc(doc *ojson.Doc, docValid bool) ThinkingConfig {

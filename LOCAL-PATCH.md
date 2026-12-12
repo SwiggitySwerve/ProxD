@@ -549,3 +549,71 @@ all-cooled round like this: a refusal before the round starts is part of the err
 round saves, so it is still returned when no recheck succeeds; a refusal of the half-open
 trial itself does not change the saved error, so the request returns what it would have
 returned before the trial ran (usually the cooldown 429).
+
+## Upstream Codex mode cherry-picks (2026-12-12)
+
+ProxD stays on the `v8.0.80` base. Four upstream commits from `v8.1.23` were cherry-picked
+(`-x`, so each names its source) to support GPT-6.3 Astra's Ultra and Persistent modes:
+`ffe3be244` (catalog add), `e6a095940` (catalog remove), `f54522960` (websocket usage records
+inherit reasoning effort) and `d059100f2` (persistent and ultra modes). Picked in upstream's
+order, the embedded catalog ends with the same single `gpt-6.3-astra` entry per Codex plan as
+`v8.1.23`.
+
+Two adaptations, both in the `d059100f2` pick:
+
+- `internal/thinking/validate.go` conflicted: upstream's version of `ValidateConfig` has
+  `userDefined` and `sameFamily` handling that ProxD's base lacks. ProxD's validation is kept
+  as is, and upstream's one new rule is added in front of the capability switch: a Responses
+  request to Codex whose effort is `disabled` (Codex's wire value for Persistent) passes
+  through unchanged when the model declares the `persistent` mode.
+- `internal/registry/model_registry.go` imports `slices`, which upstream's `cloneModelInfo`
+  change uses and ProxD's base did not import.
+
+Review follow-ups on the same branch:
+
+- `8ba2b6830` (upstream, clean pick): extracted effort labels are cloned, so websocket
+  sessions that remember per-response efforts no longer pin whole request bodies.
+- `5fec95cf4` (upstream, conflicted in the embedded client catalog and its tests): named
+  client templates drop `audio` from `input_modalities`, which Codex clients before 0.177
+  cannot parse. ProxD's catalog is kept and `audio` removed by hand from the `gpt-6.3-astra`,
+  `gpt-6.2-sol` and `gpt-5.5` templates.
+- The embedded `gpt-6.3-astra` entries carry `support_configuration_update: true` and
+  `native_capabilities.web_search: true` (upstream's omit both; every other Codex model and the
+  live catalog have web search). Without it a hub on the embedded fallback catalog strips the
+  `configuration_update` items that switch to Persistent mid-session.
+- When the client catalog's default effort is missing or is a mode, the default falls back to
+  the first ordinary level, not the first listed entry; a list of only modes has no default.
+- The embedded client catalog keeps main's hidden `gpt-6-chat-thinking` template (upstream's
+  refresh dropped it, which would list the model as visible and API-supported).
+- Not changed in Go: the remote registry catalog omits `support_configuration_update` for
+  `gpt-6.3-astra`. ProxD's catalog sidecar fills it in from the ChatGPT account's
+  `supports_reasoning_effort_updates`, so the sidecar remains its single owner.
+  When an account fetch fails or returns a malformed body, the sidecar reuses the last account
+  list it fetched for the same credential and account, so a refresh never serves the catalog
+  without that capability once it has been seen. If the proxy cannot even list credentials,
+  the list is reused only for the credential it came from. A list with entries but no usable
+  model (no non-blank string slug) also keeps it. An explicitly empty list, an unusable credential or a different
+  credential or account clears it. Which credential and account is current is ordered by when
+  each request started, so an older request can neither switch nor clear it after a newer one
+  confirmed it. A fetched list is stored only for the current credential and account and only if
+  no newer request stored first, so an overlapping failure cannot lose a good fetch. Models the
+  sidecar adds from the account keep their Ultra and Persistent modes, and malformed plan or
+  effort entries are ignored.
+- Modes across credentials: upstream offers a model's modes from whichever credential
+  registered it last, so a Free credential (no modes) registered after a Pro one hid Ultra.
+  ProxD offers Ultra when any credential serving the model declares it (Codex resolves it to
+  ordinary effort levels) and Persistent only when every one does (it reaches the hub as
+  `disabled`, which only a credential declaring the mode accepts), in either order and also
+  when credentials configure thinking explicitly.
+- Not handled (as upstream): usage records for the successor of an accepted steer take the
+  parent's effort, not an effort update carried in the steer's own input. Only the usage
+  label is affected, and whether the upstream accepts such input on a steer is unverified.
+- Size: Codex clients before 0.177 refuse a model list over 1 MiB (0.177.3 accepts more). The
+  `gpt-6.3-astra` template adds about 84 KB. The Codex hub registers only Codex models, and
+  the Codex Pro list built from the embedded templates is 958,869 bytes for Codex 0.162; a test
+  keeps it under 1 MiB. A hub that also registered Claude and Gemini models would exceed it
+  for those clients, as `main` already does once xAI, Kimi or Meta models are added.
+- Not handled: a catalog giving a mode-capable model only levels below `xhigh` (for example
+  `levels: [medium]` with both modes). Codex 0.177.3 would then resolve Ultra's multi-agent
+  effort to `persistent`, which the hub rejects. No listed model has that shape (both Astra
+  models with modes list `xhigh` and `max`).
