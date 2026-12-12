@@ -583,6 +583,12 @@ Review follow-ups on the same branch:
 - Not changed in Go: the remote registry catalog omits `support_configuration_update` for
   `gpt-6.3-astra`. ProxD's catalog sidecar fills it in from the ChatGPT account's
   `supports_reasoning_effort_updates`, so the sidecar remains its single owner.
+  When an account fetch fails, the sidecar reuses the last account list it fetched, so a
+  refresh never serves the catalog without that capability once it has been seen.
+- Not handled: a catalog giving a mode-capable model only levels below `xhigh` (for example
+  `levels: [medium]` with both modes). Codex 0.177.3 would then resolve Ultra's multi-agent
+  effort to `persistent`, which the hub rejects. No listed model has that shape (both Astra
+  models with modes list `xhigh` and `max`).
 
 ## Upstream Codex and Claude fix cherry-picks (2026-12-12)
 

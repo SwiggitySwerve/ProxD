@@ -173,6 +173,31 @@ class CatalogTest(unittest.TestCase):
                 _, catalog = self.start([credential()], api_call_reply=reply)
                 self.assertEqual(catalog.load_account_models(), [])
 
+    def test_failed_refresh_keeps_the_last_account_models(self):
+        # A failed account fetch must not strip account-derived capabilities (effort updates)
+        # from a catalog the hub would otherwise accept.
+        for name, reply in [
+            ("non-200", {"status_code": 429, "header": {}, "body": "{}"}),
+            ("not json", {"status_code": 200, "header": {}, "body": "<html>"}),
+        ]:
+            with self.subTest(name):
+                proxy, catalog = self.start([credential()])
+                self.assertEqual(catalog.load_account_models(), MODELS)
+                proxy.api_call_reply = reply
+                self.assertEqual(catalog.load_account_models(), MODELS)
+
+    def test_unreachable_proxy_keeps_the_last_account_models(self):
+        proxy, catalog = self.start([credential()])
+        self.assertEqual(catalog.load_account_models(), MODELS)
+        proxy.close()
+        self.assertEqual(catalog.load_account_models(), MODELS)
+
+    def test_unavailable_credential_drops_the_last_account_models(self):
+        proxy, catalog = self.start([credential()])
+        self.assertEqual(catalog.load_account_models(), MODELS)
+        proxy.credentials = [credential(disabled=True)]
+        self.assertEqual(catalog.load_account_models(), [])
+
     def test_unreachable_proxy_returns_empty(self):
         proxy, catalog = self.start([credential()])
         proxy.close()
