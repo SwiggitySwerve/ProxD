@@ -782,6 +782,37 @@ func TestSanitizeCodexClientReasoningMetadataNeverDefaultsToAMode(t *testing.T) 
 	}
 }
 
+func TestSanitizeCodexClientReasoningMetadataModesOnlyHasNoDefault(t *testing.T) {
+	entry := map[string]any{
+		"supported_reasoning_levels": []any{map[string]any{"effort": "ultra"}, map[string]any{"effort": "persistent"}},
+		"default_reasoning_level":    "ultra",
+		"model_messages": map[string]any{
+			"persistent_instructions": "keep going",
+			"persistent_turn_budget":  map[string]any{"budget_seconds": 86400},
+		},
+	}
+	sanitizeCodexClientReasoningMetadata(entry, "0.177.3")
+	if got, ok := entry["default_reasoning_level"]; ok {
+		t.Fatalf("default_reasoning_level = %v, want no default when only modes are listed", got)
+	}
+}
+
+func TestCodexClientModelsResponse_ChatThinkingStaysHidden(t *testing.T) {
+	resp := BuildResponseForClient([]map[string]any{{
+		"id": "gpt-6-chat-thinking",
+	}}, nil, false, "")
+	models, ok := resp["models"].([]map[string]any)
+	if !ok || len(models) != 1 {
+		t.Fatalf("models = %#v, want one model", resp["models"])
+	}
+	if got := stringModelValue(models[0], "visibility"); got != "hide" {
+		t.Fatalf("visibility = %q, want hide", got)
+	}
+	if got, _ := models[0]["supported_in_api"].(bool); got {
+		t.Fatalf("supported_in_api = true, want false")
+	}
+}
+
 func TestCodexClientModelsResponse_PrefixedRouteInheritsCanonicalTemplate(t *testing.T) {
 	resp := BuildResponseForClient([]map[string]any{{
 		"id": "1/gpt-6-astra",
