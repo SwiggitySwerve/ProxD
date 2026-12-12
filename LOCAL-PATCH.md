@@ -668,7 +668,7 @@ Left out on purpose:
   the Claude hub has no cloak config and Claude Code clients pass through.
 - Upstream's conductor, cooldown and selection rewrites (`4957c31ca`, `a44702efb`, `37caab7d7`,
   `42b13fff4`, `de7e84f79`, `609c7e80e`, `e4c08be1c`, `73bd198bd`): ProxD owns that behaviour
-  (docs/cooldown-redesign).
+  (`sdk/cliproxy/auth/conductor_cooldown.go` and the conductor's selection code).
 - `06c1534ac` (it brings a Gemini test that needs `096f77932`) and `5b857eccb` (it removes
   GPT-6.1 Terra from the embedded catalog).
 - Picks that a review showed misbehave against ProxD's conductor without further upstream work:
