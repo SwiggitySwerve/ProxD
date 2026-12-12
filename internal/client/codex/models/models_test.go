@@ -737,6 +737,51 @@ func TestSanitizeCodexClientReasoningMetadataPreservesEmptyArray(t *testing.T) {
 	}
 }
 
+func TestSanitizeCodexClientReasoningMetadataNeverDefaultsToAMode(t *testing.T) {
+	persistentMessages := map[string]any{
+		"persistent_instructions": "keep going",
+		"persistent_turn_budget":  map[string]any{"budget_seconds": 86400},
+	}
+	tests := []struct {
+		name        string
+		levels      []any
+		defaultIn   string
+		wantDefault string
+	}{
+		{
+			name:        "persistent listed first and named default",
+			levels:      []any{map[string]any{"effort": "persistent"}, map[string]any{"effort": "medium"}},
+			defaultIn:   "persistent",
+			wantDefault: "medium",
+		},
+		{
+			name:        "ultra listed first and named default",
+			levels:      []any{map[string]any{"effort": "ultra"}, map[string]any{"effort": "high"}},
+			defaultIn:   "ultra",
+			wantDefault: "high",
+		},
+		{
+			name:        "unknown default with a mode listed first",
+			levels:      []any{map[string]any{"effort": "persistent"}, map[string]any{"effort": "low"}, map[string]any{"effort": "max"}},
+			defaultIn:   "unknown",
+			wantDefault: "low",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			entry := map[string]any{
+				"supported_reasoning_levels": tt.levels,
+				"default_reasoning_level":    tt.defaultIn,
+				"model_messages":             persistentMessages,
+			}
+			sanitizeCodexClientReasoningMetadata(entry, "0.177.3")
+			if got := stringModelValue(entry, "default_reasoning_level"); got != tt.wantDefault {
+				t.Fatalf("default_reasoning_level = %q, want %q", got, tt.wantDefault)
+			}
+		})
+	}
+}
+
 func TestCodexClientModelsResponse_PrefixedRouteInheritsCanonicalTemplate(t *testing.T) {
 	resp := BuildResponseForClient([]map[string]any{{
 		"id": "1/gpt-6-astra",

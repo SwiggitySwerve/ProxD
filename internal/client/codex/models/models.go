@@ -947,7 +947,14 @@ func sanitizeCodexClientReasoningMetadata(entry map[string]any, clientVersion st
 
 	defaultLevel := normalizeCodexClientReasoningLevel(stringModelValue(entry, "default_reasoning_level"), clientVersion)
 	if _, ok := allowedDefaults[defaultLevel]; !ok || defaultLevel == "ultra" || defaultLevel == "persistent" {
+		// Modes are never the default; fall back to the first ordinary level.
 		defaultLevel = stringModelValue(levels[0].(map[string]any), "effort")
+		for _, level := range levels {
+			if effort := stringModelValue(level.(map[string]any), "effort"); effort != "ultra" && effort != "persistent" {
+				defaultLevel = effort
+				break
+			}
+		}
 	}
 
 	entry["supported_reasoning_levels"] = levels
