@@ -16,8 +16,8 @@ from ~/.config/proxd/catalog/extra-models.json whose id upstream doesn't list
 yet, and listed GPT models from the ultrafast account that upstream does not have
 yet, added to each codex-<plan> section their available_in_plans maps to (codex-pro
 when the account lists no plans). Account metadata refreshes context length, effort-update support and
-Codex speed tiers on models already listed. A failed account fetch reuses the last account list
-fetched (none before the first success). If the
+Codex speed tiers on models already listed. A failed or malformed account fetch reuses the last
+account list fetched for the same credential and account (none before the first success). If the
 upstream fetch fails it returns 502 and the proxy keeps its last valid catalog. Serves :8318 on all interfaces (LAN + tailnet subnet route);
 without a valid client key the proxy itself refuses the upstream call.
 
@@ -36,6 +36,7 @@ Without "credential" the account models are skipped and only upstream data is se
 """
 import json
 import os
+import threading
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -99,31 +100,61 @@ def management(method: str, path: str, body=None):
         return json.load(resp)
 
 
-# The last account model list fetched; a failed fetch reuses it so the served catalog keeps
-# account-derived capabilities (effort updates, speed tiers) instead of silently losing them.
-_last_account_models: list = []
+# The last account model list fetched, tagged with the (credential, account) it came from. A failed
+# fetch for the same identity reuses it so the served catalog keeps account-derived capabilities
+# (effort updates, speed tiers) instead of silently losing them. Requests run on threads, so the
+# generation stops a slow fetch that began before an invalidation from restoring stale data.
+_account_cache_lock = threading.Lock()
+_account_cache: tuple = (None, [])
+_account_cache_generation = 0
+
+
+def _cached_account_models(identity) -> list:
+    """The cached list when it belongs to identity, or to whatever was last seen when identity is unknown."""
+    with _account_cache_lock:
+        cached_identity, models = _account_cache
+    return models if identity is None or identity == cached_identity else []
+
+
+def _store_account_models(identity, models: list, generation: int) -> None:
+    global _account_cache, _account_cache_generation
+    with _account_cache_lock:
+        if generation == _account_cache_generation:
+            _account_cache = (identity, models)
+            _account_cache_generation += 1
+
+
+def _forget_account_models() -> None:
+    global _account_cache, _account_cache_generation
+    with _account_cache_lock:
+        _account_cache = (None, [])
+        _account_cache_generation += 1
 
 
 def load_account_models() -> list:
     """Live Codex catalog for the ultrafast account, fetched through the proxy.
 
-    Empty when the credential is unusable. When the fetch itself fails, the last list fetched.
+    Empty when the credential is unusable. When the fetch itself fails or its reply is malformed,
+    the last list fetched for the same credential and account.
     """
-    global _last_account_models
+    with _account_cache_lock:
+        generation = _account_cache_generation
+    identity = None
     try:
         name = load_config().get("credential")
         if not name:
-            _last_account_models = []
+            _forget_account_models()
             return []
         cred = next((c for c in management("GET", "/credentials")["files"]
                      if c.get("name") == name and c.get("provider") == "codex"), None)
         if cred is None or cred.get("disabled") or not cred.get("auth_index"):
-            _last_account_models = []
+            _forget_account_models()
             return []
         account_id = (cred.get("id_token") or {}).get("chatgpt_account_id")
         if not account_id:
-            _last_account_models = []
+            _forget_account_models()
             return []
+        identity = (name, account_id)
         reply = management("POST", "/requests/api-call", {
             "auth_index": cred["auth_index"],
             "method": "GET",
@@ -136,12 +167,16 @@ def load_account_models() -> list:
             },
         })
         if reply.get("status_code") != 200:
-            return _last_account_models
-        models = json.loads(reply["body"]).get("models") or []
+            return _cached_account_models(identity)
+        body = json.loads(reply["body"])
     except (OSError, ValueError, KeyError, StopIteration, urllib.error.URLError):
-        return _last_account_models
-    _last_account_models = [model for model in models if isinstance(model, dict) and model.get("slug")]
-    return _last_account_models
+        return _cached_account_models(identity)
+    models = body.get("models") if isinstance(body, dict) else None
+    if not isinstance(models, list):
+        return _cached_account_models(identity)
+    listed = [model for model in models if isinstance(model, dict) and model.get("slug")]
+    _store_account_models(identity, listed, generation)
+    return listed
 
 
 def current_gpt_models(account_models: list) -> list:
