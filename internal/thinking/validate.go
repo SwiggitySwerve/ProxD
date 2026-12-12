@@ -83,6 +83,13 @@ func ValidateConfig(config ThinkingConfig, modelInfo *registry.ModelInfo, fromFo
 	strictBudget := !fromSuffix && fromFormat != "" && isSameProviderFamily(fromFormat, toFormat) && !modelFamilyMismatch
 	budgetDerivedFromLevel := false
 
+	// Codex sends Persistent as "disabled" on the wire, not as a ranked level or ModeNone.
+	if config.Mode == ModeLevel && !fromSuffix && isResponsesFormat(fromFormat) && toFormat == "codex" && HasLevel(support.Modes, "persistent") &&
+		strings.EqualFold(strings.TrimSpace(string(config.Level)), "disabled") {
+		config.Level = "disabled"
+		return &config, nil
+	}
+
 	capability := detectModelCapability(modelInfo)
 	switch capability {
 	case CapabilityBudgetOnly:
