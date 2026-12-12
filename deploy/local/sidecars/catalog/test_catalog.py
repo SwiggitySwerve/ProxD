@@ -255,6 +255,27 @@ class RegistryMergeTest(unittest.TestCase):
         self.assertIs(by_id["gpt-6.3-astra"]["support_configuration_update"], True)
         self.assertIs(by_id["gpt-6.3-luna"]["support_configuration_update"], False)
 
+    def test_known_model_gains_effort_updates_the_account_supports(self):
+        # Upstream listed gpt-6.3-astra without support_configuration_update (12 Dec 2026).
+        registry = registry_with_codex_sections()
+        self.catalog.apply_current_gpt_models(registry, [
+            account_model("gpt-6.1-sol", ["plus"], supports_reasoning_effort_updates=True),
+        ])
+        (entry,) = [m for m in registry["codex-plus"] if m["id"] == "gpt-6.1-sol"]
+        self.assertIs(entry["support_configuration_update"], True)
+        self.assertNotIn("support_configuration_update", registry["codex-pro"][0])
+
+    def test_listed_effort_update_setting_wins_over_the_account(self):
+        registry = registry_with_codex_sections()
+        registry["codex-plus"][0]["support_configuration_update"] = False
+        registry["codex-pro"][0]["support_configuration_update"] = True
+        self.catalog.apply_current_gpt_models(registry, [
+            account_model("gpt-6.1-sol", ["plus"], supports_reasoning_effort_updates=True),
+            account_model("gpt-6.1-sol", ["pro"], supports_reasoning_effort_updates=False),
+        ])
+        self.assertIs(registry["codex-plus"][0]["support_configuration_update"], False)
+        self.assertIs(registry["codex-pro"][0]["support_configuration_update"], True)
+
     def test_known_model_context_is_raised_in_its_plan_sections(self):
         registry = registry_with_codex_sections()
         self.catalog.apply_current_gpt_models(registry, [account_model("gpt-6.1-sol", ["plus", "pro"])])
