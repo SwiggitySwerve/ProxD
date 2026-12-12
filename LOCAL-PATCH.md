@@ -573,8 +573,13 @@ Review follow-ups on the same branch:
 
 - `8ba2b6830` (upstream, clean pick): extracted effort labels are cloned, so websocket
   sessions that remember per-response efforts no longer pin whole request bodies.
-- The embedded `gpt-6.3-astra` entries carry `support_configuration_update: true` (upstream's
-  omit it). Without it a hub on the embedded fallback catalog strips the
+- `5fec95cf4` (upstream, conflicted in the embedded client catalog and its tests): named
+  client templates drop `audio` from `input_modalities`, which Codex clients before 0.177
+  cannot parse. ProxD's catalog is kept and `audio` removed by hand from the `gpt-6.3-astra`,
+  `gpt-6.2-sol` and `gpt-5.5` templates.
+- The embedded `gpt-6.3-astra` entries carry `support_configuration_update: true` and
+  `native_capabilities.web_search: true` (upstream's omit both; every other Codex model and the
+  live catalog have web search). Without it a hub on the embedded fallback catalog strips the
   `configuration_update` items that switch to Persistent mid-session.
 - When the client catalog's default effort is missing or is a mode, the default falls back to
   the first ordinary level, not the first listed entry; a list of only modes has no default.
@@ -585,9 +590,11 @@ Review follow-ups on the same branch:
   `supports_reasoning_effort_updates`, so the sidecar remains its single owner.
   When an account fetch fails or returns a malformed body, the sidecar reuses the last account
   list it fetched for the same credential and account, so a refresh never serves the catalog
-  without that capability once it has been seen. An explicitly empty list, an unusable
-  credential or a different account clears it, and a fetch that finishes after a clear cannot
-  restore it.
+  without that capability once it has been seen. If the proxy cannot even list credentials,
+  the list is reused only for the credential it came from. An explicitly empty list, an
+  unusable credential or a different credential or account clears it. Cache writes are ordered
+  by when their request started, so an older request can neither restore a cleared list nor
+  replace or clear a newer one.
 - Not handled: a catalog giving a mode-capable model only levels below `xhigh` (for example
   `levels: [medium]` with both modes). Codex 0.177.3 would then resolve Ultra's multi-agent
   effort to `persistent`, which the hub rejects. No listed model has that shape (both Astra
