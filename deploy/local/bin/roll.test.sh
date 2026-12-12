@@ -185,16 +185,9 @@ check "roll.sh keeps both records when a rollback follows a failed restart at on
   [ "$(ls "$T/data/codex/rollback/" | wc -l)" = 2 ]
 check "roll.sh gemini prints the rollback command" grep -qF "rollback: $BIN/roll.sh gemini $OLD --approved" <<<"$out"
 
-# --- nightly windows ---------------------------------------------------------
 # shellcheck source=roll-all.sh
 . "$BIN/roll-all.sh"
 at() { date -u -d "2026-11-21 $1" +%s; }
-for t in 00:39 07:00 11:59 13:00 15:00 23:59; do
-  check "window clear at $t UTC" [ -z "$(window_reason "$(at "$t")")" ]
-done
-for t in 00:40 01:00 02:30 03:59 04:00 04:19 04:20 06:59 12:00 12:20 12:59; do
-  check "window blocks at $t UTC" [ -n "$(window_reason "$(at "$t")")" ]
-done
 
 # --- quiet timers ------------------------------------------------------------
 timers 600 -300
@@ -258,9 +251,13 @@ check "roll-all dry-run starts no unit" [ ! -e "$T/systemd-run.args" ]
 check "roll-all refuses without --approved" bash -c '! "$1/roll-all.sh" "$2" 2>/dev/null' _ "$BIN" "$NEW"
 
 reset_units
-check "roll-all refuses in a nightly window" \
-  bash -c '! ROLL_ALL_NOW=$3 "$1/roll-all.sh" --approved "$2" 2>/dev/null' _ "$BIN" "$NEW" "$(at 02:00)"
-check "roll-all in a window started no unit" [ ! -e "$T/systemd-run.args" ]
+# No time-of-day window: the operator decides when to roll (user direction, 12 Dec 2026).
+for t in 00:40 02:00 04:20 12:20; do
+  rm -f "$T/systemd-run.args"
+  ROLL_ALL_NOW=$(at "$t") "$BIN/roll-all.sh" --approved "$NEW" >/dev/null 2>&1 || true
+  check "roll-all starts its unit at $t UTC" [ -e "$T/systemd-run.args" ]
+done
+reset_units
 
 reset_units
 echo gemini >"$T/unsubscribed"

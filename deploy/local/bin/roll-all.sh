@@ -11,8 +11,6 @@
 #     from a shell, it re-executes itself there and follows the unit's log file, so a
 #     terminal, T3 or Claude session that dies mid-roll (proxd-claude carries the
 #     operator's own Claude sessions) cannot leave a hub half rolled.
-#   - It refuses to start in a nightly window, or less than WINDOW_MARGIN_MIN (20) minutes
-#     before one, and stops before the next hub if one comes up mid-run.
 #   - It restarts a hub only when none of the sidecar timers that touch the hubs fires in
 #     the next QUIET_BEFORE (120) seconds, none fired in the last QUIET_AFTER (60) seconds
 #     and none of their services is running. The times come from
@@ -44,9 +42,6 @@ HUBS=""  # discovered by read_quadlets
 # other discovered hub follows alphabetically. codex goes first so the image proves itself
 # before proxd-claude, which carries the operator's own Claude sessions, restarts.
 ROLL_ORDER=${ROLL_ORDER:-codex claude}
-# UTC; 04:20 is prox-usage-nightly.
-NIGHTLY_WINDOWS="01:00-04:00 04:20-07:00 12:20-13:00"
-WINDOW_MARGIN_MIN=${WINDOW_MARGIN_MIN:-20}
 # proxd-claude-ua-sync can itself restart proxd-claude.
 QUIET_TIMERS=${QUIET_TIMERS:-proxd-recovery-check.timer proxd-rerank.timer prox-auth-janitor.timer proxd-claude-ua-sync.timer}
 QUIET_BEFORE=${QUIET_BEFORE:-120}
@@ -54,25 +49,12 @@ QUIET_AFTER=${QUIET_AFTER:-60}
 QUIET_WAIT=${QUIET_WAIT:-900}
 SUBSCRIBE_TIMEOUT=${SUBSCRIBE_TIMEOUT:-180}
 # Settings the unit needs from this environment (systemd-run does not pass it on).
-PASS_ENV="PATH LIVE_UNIT_DIR LIVE_DATA_ROOT EXPORTER_URL WINDOW_MARGIN_MIN QUIET_TIMERS QUIET_BEFORE QUIET_AFTER QUIET_WAIT SUBSCRIBE_TIMEOUT ROLL_ALL_NOW ROLL_ORDER"
+PASS_ENV="PATH LIVE_UNIT_DIR LIVE_DATA_ROOT EXPORTER_URL QUIET_TIMERS QUIET_BEFORE QUIET_AFTER QUIET_WAIT SUBSCRIBE_TIMEOUT ROLL_ALL_NOW ROLL_ORDER"
 
 log() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 die() { log "error: $*" >&2; exit 1; }
-# ROLL_ALL_NOW (epoch seconds) pins the clock for the window and timer checks (tests).
+# ROLL_ALL_NOW (epoch seconds) pins the clock for the timer checks (tests).
 now_s() { echo "${ROLL_ALL_NOW:-$(date -u +%s)}"; }
-hm() { echo $((10#${1%:*} * 60 + 10#${1#*:})); }
-
-# window_reason <epoch>: why no roll may start at that time, or nothing.
-window_reason() {
-  local m=$((($1 % 86400) / 60)) w s e
-  for w in $NIGHTLY_WINDOWS; do
-    s=$(hm "${w%-*}") e=$(hm "${w#*-}")
-    if [ "$m" -ge $((s - WINDOW_MARGIN_MIN)) ] && [ "$m" -lt "$e" ]; then
-      echo "nightly window $w UTC (or less than $WINDOW_MARGIN_MIN min before it)"
-      return
-    fi
-  done
-}
 
 # quiet_reason <epoch>: why no hub may restart at that time, or nothing.
 quiet_reason() {
@@ -237,8 +219,6 @@ stop() {
 wait_quiet() { # wait_quiet <hub>
   local i reason last=
   for ((i = 0; i < QUIET_WAIT / 5; i++)); do
-    reason=$(window_reason "$(now_s)")
-    [ -z "$reason" ] || stop "before proxd-$1: $reason"
     reason=$(quiet_reason "$(now_s)")
     [ -n "$reason" ] || return 0
     [ "$reason" = "$last" ] || log "proxd-$1 waits: $reason"
@@ -295,8 +275,6 @@ dry_run() {
   local hub reason
   echo "roll-all dry-run: nothing will be changed"
   if podman image exists "$IMAGE"; then echo "image:    $IMAGE (present)"; else echo "image:    $IMAGE (NOT FOUND: a live run would refuse)"; fi
-  reason=$(window_reason "$(now_s)")
-  echo "window:   ${reason:-clear}"
   reason=$(quiet_reason "$(now_s)")
   echo "timers:   ${reason:-quiet now} (watching $QUIET_TIMERS)"
   echo "would run: systemd-run --user --wait --collect --unit=proxd-roll-all-<timestamp> -p IOSchedulingClass=idle -p Nice=10 $SELF --approved $IMAGE"
@@ -333,9 +311,6 @@ main() {
     return
   fi
   [ "$approved" = 1 ] || die "rolling the live hubs requires --approved (or use --dry-run)"
-  local reason
-  reason=$(window_reason "$(now_s)")
-  [ -z "$reason" ] || die "refusing to start: $reason"
 
   if ! in_unit; then
     local stamp unit v env_args=() rc=0 tail_pid
