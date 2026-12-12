@@ -250,14 +250,16 @@ check "roll-all dry-run touches nothing" [ "$(img codex)$(img claude)$(img gemin
 check "roll-all dry-run starts no unit" [ ! -e "$T/systemd-run.args" ]
 check "roll-all refuses without --approved" bash -c '! "$1/roll-all.sh" "$2" 2>/dev/null' _ "$BIN" "$NEW"
 
-reset_units
 # No time-of-day window: the operator decides when to roll (user direction, 12 Dec 2026).
+cp "$T/timers.json" "$T/timers.saved"
 for t in 00:40 02:00 04:20 12:20; do
-  rm -f "$T/systemd-run.args"
-  ROLL_ALL_NOW=$(at "$t") "$BIN/roll-all.sh" --approved "$NEW" >/dev/null 2>&1 || true
-  check "roll-all starts its unit at $t UTC" [ -e "$T/systemd-run.args" ]
+  reset_units
+  NOW=$(at "$t") timers
+  ROLL_ALL_NOW=$(at "$t") "$BIN/roll-all.sh" --approved "$NEW" >"$T/out" 2>&1 && ok "roll-all rolls at $t UTC" ||
+    { bad "roll-all rolls at $t UTC"; cat "$T/out"; }
+  check "roll-all at $t UTC rolled every hub" [ "$(img codex)$(img claude)$(img gemini)" = "$NEW$NEW$NEW" ]
 done
-reset_units
+mv "$T/timers.saved" "$T/timers.json"
 
 reset_units
 echo gemini >"$T/unsubscribed"
