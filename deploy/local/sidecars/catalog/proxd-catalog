@@ -102,12 +102,15 @@ def management(method: str, path: str, body=None):
 
 # The last account model list fetched, tagged with the (credential, account) it came from. A failed
 # fetch for the same credential reuses it so the served catalog keeps account-derived capabilities
-# (effort updates, speed tiers) instead of silently losing them. Requests run on threads, so every
-# write (a store, a clear, or a claim of the credential and account a request sees) carries the
-# sequence number of the request that made it, and a request that started earlier than the last
-# write cannot write.
+# (effort updates, speed tiers) instead of silently losing them. Requests run on threads and each
+# takes a sequence number. Which credential and account is current is ordered by those numbers, so
+# an older request can neither switch nor clear it after a newer one confirmed it. A fetched list
+# is stored only for the current credential and account, and only if no newer request stored first.
 _account_cache_lock = threading.Lock()
-_account_cache: tuple = (None, [], 0)  # (identity, models, sequence of the last write)
+_account_identity = None  # (credential name, account id or None until the proxy reports it)
+_account_identity_seq = 0
+_account_models: list = []
+_account_models_seq = 0
 _account_request_seq = 0
 
 
@@ -121,37 +124,46 @@ def _next_account_request() -> int:
 def _cached_account_models(name, account_id=None) -> list:
     """The cached list when it came from credential name (and account_id, when known)."""
     with _account_cache_lock:
-        cached_identity, models, _ = _account_cache
-    if cached_identity is None or cached_identity[0] != name:
+        identity, models = _account_identity, _account_models
+    if identity is None or identity[0] != name or identity[1] is None:
         return []
-    if account_id is not None and cached_identity[1] != account_id:
+    if account_id is not None and identity[1] != account_id:
         return []
     return models
 
 
-def _write_account_cache(seq: int, identity, models: list) -> None:
-    global _account_cache
+def _set_identity_locked(seq: int, identity) -> None:
+    global _account_identity, _account_identity_seq, _account_models, _account_models_seq
+    _account_identity, _account_identity_seq = identity, seq
+    _account_models, _account_models_seq = [], 0
+
+
+def _forget_account_models(seq: int) -> None:
     with _account_cache_lock:
-        if seq >= _account_cache[2]:
-            _account_cache = (identity, models, seq)
+        if seq >= _account_identity_seq:
+            _set_identity_locked(seq, None)
 
 
 def _claim_account(seq: int, name: str, account_id=None) -> None:
-    """Record the credential (and account) this request sees, dropping a list from any other.
-
-    A claim is a write even when it matches the cache or nothing is cached, so no older request
-    can store or clear after it.
-    """
-    global _account_cache
+    """Record the credential (and account) this request sees, dropping a list from any other."""
+    global _account_identity, _account_identity_seq
     with _account_cache_lock:
-        cached_identity, models, last_seq = _account_cache
-        if seq < last_seq:
-            return
-        if cached_identity is not None and cached_identity[0] == name and \
-                account_id in (None, cached_identity[1]):
-            _account_cache = (cached_identity, models, seq)
-        else:
-            _account_cache = ((name, account_id), [], seq)
+        identity = _account_identity
+        if identity is not None and identity[0] == name and account_id in (None, identity[1]):
+            _account_identity_seq = max(_account_identity_seq, seq)
+        elif identity == (name, None) and account_id is not None:
+            # The first report of the account for this credential, whichever request makes it.
+            _account_identity = (name, account_id)
+            _account_identity_seq = max(_account_identity_seq, seq)
+        elif seq >= _account_identity_seq:
+            _set_identity_locked(seq, (name, account_id))
+
+
+def _store_account_models(seq: int, identity, models: list) -> None:
+    global _account_models, _account_models_seq
+    with _account_cache_lock:
+        if identity == _account_identity and seq >= _account_models_seq:
+            _account_models, _account_models_seq = models, seq
 
 
 def load_account_models() -> list:
@@ -165,17 +177,17 @@ def load_account_models() -> list:
     try:
         name = load_config().get("credential")
         if not name:
-            _write_account_cache(seq, None, [])
+            _forget_account_models(seq)
             return []
         _claim_account(seq, name)
         cred = next((c for c in management("GET", "/credentials")["files"]
                      if c.get("name") == name and c.get("provider") == "codex"), None)
         if cred is None or cred.get("disabled") or not cred.get("auth_index"):
-            _write_account_cache(seq, None, [])
+            _forget_account_models(seq)
             return []
         account_id = (cred.get("id_token") or {}).get("chatgpt_account_id")
         if not account_id:
-            _write_account_cache(seq, None, [])
+            _forget_account_models(seq)
             return []
         _claim_account(seq, name, account_id)
         reply = management("POST", "/requests/api-call", {
@@ -201,7 +213,7 @@ def load_account_models() -> list:
               and isinstance(model.get("slug"), str) and model["slug"].strip()]
     if models and not listed:
         return _cached_account_models(name, account_id)
-    _write_account_cache(seq, (name, account_id), listed)
+    _store_account_models(seq, (name, account_id), listed)
     return listed
 
 
@@ -222,7 +234,12 @@ def openai_registry_entry(account_model: dict) -> dict:
     levels = [
         level.get("effort")
         for level in account_model.get("supported_reasoning_levels") or []
-        if isinstance(level, dict) and level.get("effort") in PROXY_LEVELS
+        if isinstance(level, dict) and isinstance(level.get("effort"), str) and level["effort"] in PROXY_LEVELS
+    ]
+    modes = [
+        level["effort"]
+        for level in account_model.get("supported_reasoning_levels") or []
+        if isinstance(level, dict) and level.get("effort") in ("ultra", "persistent")
     ]
     context = account_model.get("context_window") or account_model.get("max_context_window") or 272000
     return {
@@ -235,7 +252,7 @@ def openai_registry_entry(account_model: dict) -> dict:
         "context_length": context,
         "max_completion_tokens": 128000,
         "supported_parameters": ["tools"],
-        "thinking": {"levels": levels or ["low", "medium", "high"]},
+        "thinking": {"levels": levels or ["low", "medium", "high"], **({"modes": modes} if modes else {})},
         "supportedInputModalities": account_model.get("input_modalities") or ["text", "image"],
         "supportedOutputModalities": ["text"],
         "native_capabilities": {"web_search": bool(account_model.get("supports_search_tool", True))},
@@ -248,7 +265,7 @@ def plan_sections(account_model: dict) -> list:
     plans = account_model.get("available_in_plans")
     if not isinstance(plans, list):
         plans = []
-    return sorted({PLAN_SECTIONS[plan] for plan in plans if plan in PLAN_SECTIONS}) or ["codex-pro"]
+    return sorted({PLAN_SECTIONS[plan] for plan in plans if isinstance(plan, str) and plan in PLAN_SECTIONS}) or ["codex-pro"]
 
 
 def apply_current_gpt_models(catalog: dict, account_models: list) -> None:

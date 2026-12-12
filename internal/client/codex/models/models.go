@@ -492,12 +492,19 @@ func applyCodexClientModelCapabilities(entry map[string]any, id, metadataID stri
 		constrainedThinking = pThinking
 		hasThinkingConstraint = true
 	}
+	anyModes, allModes, hasRegisteredModes := registry.GetGlobalRegistry().GetModelThinkingModes(id)
 	if hasThinkingConstraint && constrainedThinking != nil {
+		if hasRegisteredModes {
+			// Levels come from the constraint; modes follow the same order-independent policy.
+			withModes := *constrainedThinking
+			withModes.Modes = codexClientModesAcrossCredentials(anyModes, allModes)
+			constrainedThinking = &withModes
+		}
 		applyCodexClientThinkingMetadata(entry, constrainedThinking, clientVersion)
 		return
 	}
 	// Preserve native template effort descriptions, but only advertise declared modes.
-	if anyModes, allModes, ok := registry.GetGlobalRegistry().GetModelThinkingModes(id); ok {
+	if hasRegisteredModes {
 		applyCodexClientModes(entry, codexClientModesAcrossCredentials(anyModes, allModes))
 		return
 	}

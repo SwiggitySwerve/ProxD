@@ -396,6 +396,32 @@ class CatalogTest(unittest.TestCase):
         proxy.api_call_reply = {"status_code": 429, "header": {}, "body": "{}"}
         self.assertEqual(catalog.load_account_models(), MODELS)
 
+    def test_an_overlapping_failure_does_not_lose_the_first_successful_fetch(self):
+        proxy, catalog = self.start([credential()])
+        held = Gate(models_reply(MODELS))
+        replies = [held]
+        proxy.api_call_reply = lambda: replies.pop(0)() if replies else {"status_code": 429, "header": {}, "body": "{}"}
+        first = Fetch(catalog, held)
+        self.assertEqual(catalog.load_account_models(), [])
+        first.release()
+        self.assertEqual(first.result(), MODELS)
+        self.assertEqual(catalog.load_account_models(), MODELS)
+
+    def test_malformed_plans_and_levels_do_not_break_the_registry(self):
+        bad = {"slug": "gpt-9-new", "available_in_plans": [["pro"], "plus"],
+               "supported_reasoning_levels": [{"effort": ["high"]}, {"effort": "high"}]}
+        registry = {}
+        load_module().apply_current_gpt_models(registry, [bad])
+        self.assertEqual([m["id"] for m in registry["codex-plus"]], ["gpt-9-new"])
+        self.assertEqual(registry["codex-plus"][0]["thinking"]["levels"], ["high"])
+
+    def test_new_account_models_keep_their_modes(self):
+        model = {"slug": "gpt-9-new", "available_in_plans": ["pro"], "supported_reasoning_levels": [
+            {"effort": "high"}, {"effort": "max"}, {"effort": "ultra"}, {"effort": "persistent"}]}
+        registry = {}
+        load_module().apply_current_gpt_models(registry, [model])
+        self.assertEqual(registry["codex-pro"][0]["thinking"], {"levels": ["high", "max"], "modes": ["ultra", "persistent"]})
+
     def test_unavailable_credential_drops_the_last_account_models(self):
         proxy, catalog = self.start([credential()])
         self.assertEqual(catalog.load_account_models(), MODELS)
