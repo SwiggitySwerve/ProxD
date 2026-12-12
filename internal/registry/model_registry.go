@@ -1944,6 +1944,49 @@ func (r *ModelRegistry) GetModelInfo(modelID, provider string) *ModelInfo {
 	return nil
 }
 
+// GetModelThinkingModes reports the thinking modes clients registered for modelID declare:
+// anyModes holds those at least one client declares and allModes those every client declares,
+// each in first-seen order over sorted client IDs. ok is false when no client registered it.
+func (r *ModelRegistry) GetModelThinkingModes(modelID string) (anyModes, allModes []string, ok bool) {
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
+	clientIDs := make([]string, 0, len(r.clientModelInfos))
+	for clientID, infos := range r.clientModelInfos {
+		if infos[modelID] != nil {
+			clientIDs = append(clientIDs, clientID)
+		}
+	}
+	if len(clientIDs) == 0 {
+		return nil, nil, false
+	}
+	sort.Strings(clientIDs)
+	declaredBy := make(map[string]int)
+	for _, clientID := range clientIDs {
+		info := r.clientModelInfos[clientID][modelID]
+		if info.Thinking == nil {
+			continue
+		}
+		seen := make(map[string]bool, len(info.Thinking.Modes))
+		for _, mode := range info.Thinking.Modes {
+			mode = strings.ToLower(strings.TrimSpace(mode))
+			if mode == "" || seen[mode] {
+				continue
+			}
+			seen[mode] = true
+			if declaredBy[mode] == 0 {
+				anyModes = append(anyModes, mode)
+			}
+			declaredBy[mode]++
+		}
+	}
+	for _, mode := range anyModes {
+		if declaredBy[mode] == len(clientIDs) {
+			allModes = append(allModes, mode)
+		}
+	}
+	return anyModes, allModes, true
+}
+
 // convertModelToMap converts ModelInfo to the appropriate format for different handler types
 func (r *ModelRegistry) convertModelToMap(model *ModelInfo, handlerType string) map[string]any {
 	if model == nil {

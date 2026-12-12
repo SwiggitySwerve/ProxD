@@ -358,6 +358,44 @@ class CatalogTest(unittest.TestCase):
         proxy.api_call_reply = {"status_code": 429, "header": {}, "body": "{}"}
         self.assertEqual(catalog.load_account_models(), MODELS)
 
+    def test_an_older_lookup_of_another_account_does_not_replace_a_newer_confirmation(self):
+        proxy, catalog = self.start([credential(account_id="acct-placeholder-0002")])
+        self.assertEqual(catalog.load_account_models(), MODELS)
+        stale = Gate([credential()])
+        lookups = [stale]
+        proxy.credentials = lambda: lookups.pop(0)() if lookups else [credential(account_id="acct-placeholder-0002")]
+        older = Fetch(catalog, stale)
+        proxy.api_call_reply = {"status_code": 429, "header": {}, "body": "{}"}
+        self.assertEqual(catalog.load_account_models(), MODELS)
+        proxy.api_call_reply = models_reply([{"slug": "gpt-other-account", "visibility": "list"}])
+        older.release()
+        older.result()
+        proxy.close()
+        self.assertEqual(catalog.load_account_models(), MODELS)
+
+    def test_an_older_disabled_lookup_does_not_clear_a_newer_confirmation(self):
+        proxy, catalog = self.start([credential()])
+        self.assertEqual(catalog.load_account_models(), MODELS)
+        stale = Gate([credential(disabled=True)])
+        lookups = [stale]
+        proxy.credentials = lambda: lookups.pop(0)() if lookups else [credential()]
+        older = Fetch(catalog, stale)
+        proxy.api_call_reply = {"status_code": 429, "header": {}, "body": "{}"}
+        self.assertEqual(catalog.load_account_models(), MODELS)
+        older.release()
+        self.assertEqual(older.result(), [])
+        self.assertEqual(catalog.load_account_models(), MODELS)
+
+    def test_models_without_a_usable_slug_are_not_cached(self):
+        proxy, catalog = self.start([credential()])
+        self.assertEqual(catalog.load_account_models(), MODELS)
+        for bad in [["bad"], "", "  ", 7]:
+            with self.subTest(slug=bad):
+                proxy.api_call_reply = models_reply([{"slug": bad}])
+                self.assertEqual(catalog.load_account_models(), MODELS)
+        proxy.api_call_reply = {"status_code": 429, "header": {}, "body": "{}"}
+        self.assertEqual(catalog.load_account_models(), MODELS)
+
     def test_unavailable_credential_drops_the_last_account_models(self):
         proxy, catalog = self.start([credential()])
         self.assertEqual(catalog.load_account_models(), MODELS)

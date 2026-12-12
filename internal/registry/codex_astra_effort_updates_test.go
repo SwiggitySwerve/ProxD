@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/MoeForge/moego/json"
@@ -36,5 +37,22 @@ func TestEmbeddedGPT63AstraSupportsEffortUpdates(t *testing.T) {
 		if !found {
 			t.Errorf("%s: gpt-6.3-astra missing from the embedded catalog", name)
 		}
+	}
+}
+
+func TestGetModelThinkingModesAcrossClients(t *testing.T) {
+	r := newTestModelRegistry()
+	r.RegisterClient("b-pro", "codex", []*ModelInfo{{ID: "m", Thinking: &ThinkingSupport{Modes: []string{"ultra", "persistent"}}}})
+	r.RegisterClient("a-free", "codex", []*ModelInfo{{ID: "m", Thinking: &ThinkingSupport{}}})
+	anyModes, allModes, ok := r.GetModelThinkingModes("m")
+	if !ok || fmt.Sprint(anyModes) != "[ultra persistent]" || len(allModes) != 0 {
+		t.Fatalf("GetModelThinkingModes = %v, %v, %v; want [ultra persistent], [], true", anyModes, allModes, ok)
+	}
+	r.UnregisterClient("a-free")
+	if _, allModes, _ = r.GetModelThinkingModes("m"); fmt.Sprint(allModes) != "[ultra persistent]" {
+		t.Fatalf("allModes after the free client left = %v, want [ultra persistent]", allModes)
+	}
+	if _, _, ok = r.GetModelThinkingModes("missing"); ok {
+		t.Fatal("ok = true for an unregistered model")
 	}
 }
