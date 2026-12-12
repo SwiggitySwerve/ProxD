@@ -3126,7 +3126,8 @@
       ],
       "supportedOutputModalities": [
         "text"
-      ]
+      ],
+      "support_configuration_update": true
     },
     {
       "id": "gpt-6.2-astra",
@@ -3609,7 +3610,8 @@
       ],
       "supportedOutputModalities": [
         "text"
-      ]
+      ],
+      "support_configuration_update": true
     },
     {
       "id": "gpt-6.2-astra",
@@ -4092,7 +4094,8 @@
       ],
       "supportedOutputModalities": [
         "text"
-      ]
+      ],
+      "support_configuration_update": true
     },
     {
       "id": "gpt-6.2-astra",
