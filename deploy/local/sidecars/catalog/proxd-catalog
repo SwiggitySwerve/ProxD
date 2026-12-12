@@ -15,7 +15,7 @@ It also serves GET /registry/models.json, the proxy's model registry source
 from ~/.config/proxd/catalog/extra-models.json whose id upstream doesn't list
 yet, and listed GPT models from the ultrafast account that upstream does not have
 yet, added to each codex-<plan> section their available_in_plans maps to (codex-pro
-when the account lists no plans). Account metadata refreshes context length and
+when the account lists no plans). Account metadata refreshes context length, effort-update support and
 Codex speed tiers on models already listed. A failed account fetch keeps the upstream catalog. If the
 upstream fetch fails it returns 502 and the proxy keeps its last valid catalog. Serves :8318 on all interfaces (LAN + tailnet subnet route);
 without a valid client key the proxy itself refuses the upstream call.
@@ -187,6 +187,8 @@ def apply_current_gpt_models(catalog: dict, account_models: list) -> None:
             context = account_model.get("context_window")
             if isinstance(context, int) and context > int(entry.get("context_length") or 0):
                 entry["context_length"] = context
+            if account_model.get("supports_reasoning_effort_updates"):
+                entry["support_configuration_update"] = True
 
 
 def merged_registry() -> bytes:
