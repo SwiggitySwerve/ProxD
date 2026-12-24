@@ -156,8 +156,9 @@ short backoff.
   model while another credential is healthy. A completed verification in `clear` mode
   checks the same response headers and can release a credential-wide unified rejection
   without a second request. An independent model cooldown, an intervening change to the
-  credential or an incomplete verification prevents this clear. Scheduled probes retain
-  their own verdict and can still judge a token-budget cutoff as described above.
+  credential or an incomplete verification prevents this clear. Choose a model that can
+  finish the verification in 16 tokens. Scheduled probes retain their own verdict and can
+  still judge a token-budget cutoff as described above.
 - Usage snapshot (advisory, never clears): `GET /api/oauth/usage` with
   `anthropic-beta: oauth-2025-04-20` through the executor, at most every 10 minutes
   per cooled OAuth credential. A moved reset time (more than 1 minute), a dropped
@@ -208,11 +209,12 @@ clears the observed cooldown. A newer rejection wins. In `observe` mode the cool
 stays in place. A 429 goes through
 `MarkResult` as usual. Other providers with a registered adapter (Codex) get a synchronous
 `Verdict` per cooled credential and then selection runs again. Each credential is rechecked
-at most once per 60s. If a concurrent request is already checking an eligible credential
-in `clear` mode and no immediate choice remains, selection waits for that trial to finish
-or for the request to be canceled, up to `max-retry-interval` per round. Each caller then
-runs its own selection and inference. A failed trial leaves the original cooldown error
-intact. Token counting is not covered.
+at most once per 60s. If no immediate choice remains, selection can wait for another
+request's half-open trial of an eligible credential in `clear` mode. Cancellation or
+`max-retry-interval` ends the wait for that round. Each caller runs its own selection
+and inference. A non-streaming trial stays in progress until its reply arrives, even
+past the 60s gap. A failed trial leaves the original cooldown error intact. Selection
+does not wait on manual verification or scheduled probes. Token counting is not covered.
 Tests: `quota_all_cooled_test.go`. Staging covers the trial gap in
 `deploy/local/staging/scenarios/all-cooled-one-lifts.sh` and same-session failover and
 immediate reuse after a plan change in `deploy/local/staging/scenarios/claude-five-hour-upgrade.sh`.
