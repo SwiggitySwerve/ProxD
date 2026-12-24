@@ -10,6 +10,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -52,7 +53,8 @@ type allCooledExecutor struct {
 	lifted   map[string]bool
 	calls    map[string]int
 	// served overrides the headers of a lifted credential's 200.
-	served http.Header
+	served        http.Header
+	beforeAttempt func(string)
 	// transient counts upcoming non-quota failures per credential; each call on
 	// it consumes one and returns transientErr (a dropped connection when nil).
 	transient    map[string]int
@@ -66,6 +68,9 @@ func newAllCooledExecutor(provider string) *allCooledExecutor {
 func (e *allCooledExecutor) Identifier() string { return e.provider }
 
 func (e *allCooledExecutor) attempt(ctx context.Context, id string) bool {
+	if e.beforeAttempt != nil {
+		e.beforeAttempt(id)
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.calls[id]++
@@ -225,6 +230,144 @@ func requireModelCooldownError(t *testing.T, err error) {
 	}
 }
 
+// Hold a real request in the executor while other callers run out of choices.
+// Only the state change is shared. Every caller must get its own upstream response.
+func TestAllCooledConcurrentUpgrade(t *testing.T) {
+	for _, lifted := range []bool{true, false} {
+		t.Run(fmt.Sprintf("lifted=%t", lifted), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const id = "claude-upgrade-in-progress"
+				f := newAllCooledFixture(t, nil, internalconfig.QuotaReconcileClear, id)
+				f.manager.SetRetryConfig(2, 30*time.Second, 0)
+				coolClaudeWithHeaders(t, f.manager, id, f.model, 4*time.Hour, claudeRejected5h)
+				if lifted {
+					f.executor.served = claudeWeeklyOnlyHeaders(f.clock.now())
+					f.executor.lift(id)
+				}
+				entered, release := make(chan struct{}), make(chan struct{})
+				var first sync.Once
+				f.executor.beforeAttempt = func(string) {
+					first.Do(func() { close(entered); <-release })
+				}
+				const count = 8
+				done := make(chan error, count)
+				request := func(ctx context.Context, stream bool) {
+					req := cliproxyexecutor.Request{Model: f.model}
+					opts := cliproxyexecutor.Options{Stream: stream}
+					if !stream {
+						resp, err := f.manager.Execute(ctx, []string{"claude"}, req, opts)
+						if err == nil && !strings.Contains(string(resp.Payload), id) {
+							err = errors.New("missing upstream response")
+						}
+						done <- err
+						return
+					}
+					res, err := f.manager.ExecuteStream(ctx, []string{"claude"}, req, opts)
+					if err == nil {
+						var body string
+						for chunk := range res.Chunks {
+							if chunk.Err != nil {
+								err = chunk.Err
+							}
+							body += string(chunk.Payload)
+						}
+						if err == nil && !strings.Contains(body, id) {
+							err = errors.New("missing upstream stream")
+						}
+					}
+					done <- err
+				}
+				go request(context.Background(), true)
+				<-entered
+				for i := 1; i < count; i++ {
+					go request(context.Background(), i%2 == 0)
+				}
+				synctest.Wait()
+				if early := len(done); early != 0 {
+					t.Errorf("%d callers returned while the only eligible trial was pending", early)
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				go request(ctx, false)
+				synctest.Wait()
+				cancel()
+				synctest.Wait()
+				select {
+				case err := <-done:
+					if !errors.Is(err, context.Canceled) {
+						t.Errorf("canceled caller got %v", err)
+					}
+				default:
+					t.Error("canceled caller kept waiting")
+				}
+				close(release)
+				for range count {
+					err := <-done
+					if lifted {
+						if err != nil {
+							t.Errorf("concurrent request failed after recovery: %v", err)
+						}
+					} else {
+						requireModelCooldownError(t, err)
+					}
+				}
+				want := 1
+				if lifted {
+					want = count
+				}
+				if got := f.executor.callCount(id); got != want {
+					t.Fatalf("got %d upstream attempts, want %d", got, want)
+				}
+			})
+		})
+	}
+}
+
+// Simulate a caller whose scheduler pick still saw a cooldown while the
+// successful trial was publishing the updated credential to the scheduler.
+func TestAllCooledWaitForMatchingTrial(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const id = "claude-publishing"
+		const other = "claude-pinned-elsewhere"
+		f := newAllCooledFixture(t, nil, internalconfig.QuotaReconcileClear, id, other)
+		f.manager.SetRetryConfig(2, 3*time.Second, 0)
+		gate := &f.manager.quotaReconcile.allCooled
+		leader := newAllCooledRound(2, 0)
+		if !gate.claim(id, f.clock.now(), leader) {
+			t.Fatal("could not claim trial")
+		}
+		defer leader.releaseTrial()
+		pickErr := newModelCooldownError(f.model, f.provider, time.Hour)
+		next := func(r *allCooledRound, pin string) bool {
+			opts := cliproxyexecutor.Options{Metadata: map[string]any{cliproxyexecutor.PinnedAuthMetadataKey: pin}}
+			_, _, _, _, reselect := f.manager.allCooledNext(context.Background(), r, []string{f.provider}, f.model, opts, nil, pickErr, pickErr)
+			return reselect
+		}
+		start := time.Now()
+		if next(newAllCooledRound(2, 0), other) || !time.Now().Equal(start) {
+			t.Fatal("a request pinned elsewhere waited for the trial")
+		}
+		// The manager is already clear. Until release, the scheduler can still
+		// return its old cooldown. Followers must wait within the retry budget.
+		if next(newAllCooledRound(2, 0), id) || time.Since(start) != 3*time.Second {
+			t.Errorf("waited %s, want exactly the acquisition budget", time.Since(start))
+		}
+		follower := newAllCooledRound(2, 0)
+		woke := make(chan bool, 1)
+		go func() { woke <- next(follower, id) }()
+		synctest.Wait()
+		if len(woke) != 0 {
+			t.Error("returned before the scheduler update")
+		}
+		leader.releaseTrial()
+		if !<-woke {
+			t.Error("missed the completed trial")
+		}
+		if !next(newAllCooledRound(2, 0), id) {
+			t.Error("missed completion between the failed pick and the wait")
+		}
+	})
+}
+
 func TestAllCooledTrialServesLiftedCredentialAndClearsCooldown(t *testing.T) {
 	f := newAllCooledFixture(t, nil, internalconfig.QuotaReconcileClear, "claude-a", "claude-b")
 	f.cool(t, "claude-a")
@@ -258,6 +401,48 @@ func TestAllCooledTrialServesLiftedCredentialAndClearsCooldown(t *testing.T) {
 	}
 	if got := f.executor.callCount("claude-a"); got != callsA {
 		t.Fatalf("claude-a trialled while claude-b was healthy (calls %d -> %d)", callsA, got)
+	}
+}
+
+func TestAllCooledTrialWeeklyOnlyUpgradeServesImmediateFollowUp(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			const id = "claude-upgraded"
+			affinity := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: &SoonestResetSelector{}, TTL: time.Hour})
+			t.Cleanup(affinity.Stop)
+			f := newAllCooledFixture(t, affinity, internalconfig.QuotaReconcileClear, id)
+			coolClaudeWithHeaders(t, f.manager, id, f.model, 4*time.Hour, claudeRejected5h)
+			f.executor.served = claudeWeeklyOnlyHeaders(f.clock.now())
+			f.executor.lift(id)
+			opts := cliproxyexecutor.Options{Headers: http.Header{"Session-Id": {"upgraded-session"}}}
+			if stream {
+				opts.Stream = true
+				result, err := f.manager.ExecuteStream(context.Background(), []string{f.provider}, cliproxyexecutor.Request{Model: f.model}, opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var body string
+				for chunk := range result.Chunks {
+					if chunk.Err != nil {
+						t.Fatal(chunk.Err)
+					}
+					body += string(chunk.Payload)
+				}
+				if body != "data: served_by "+id+"\n\n" {
+					t.Fatalf("unexpected stream %q", body)
+				}
+				opts.Stream = false
+			} else if _, err := f.execute(opts); err != nil {
+				t.Fatal(err)
+			}
+			// Inside the trial gap only normal selection can serve this request.
+			if _, err := f.execute(opts); err != nil {
+				t.Fatalf("immediate follow-up after upgrade: %v", err)
+			}
+			if f.cooled(id) || f.executor.callCount(id) != 2 {
+				t.Fatalf("cooled=%v, calls=%d, want unblocked and two calls", f.cooled(id), f.executor.callCount(id))
+			}
+		})
 	}
 }
 

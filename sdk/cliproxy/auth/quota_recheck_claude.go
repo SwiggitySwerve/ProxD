@@ -75,8 +75,8 @@ func (claudeQuotaRecheckAdapter) UsageSnapshot(ctx context.Context, host QuotaRe
 // Verdict sends one minimal inference request on the credential and judges the
 // unified rate-limit headers of the response:
 //   - allowed: a completed 200 whose unified status is allowed or
-//     allowed_warning, with every window that set the cooldown reported as
-//     allowed and no window rejected;
+//     allowed_warning, with every blocking window allowed or the five-hour
+//     window replaced by a weekly-only allowance, and no window rejected;
 //   - limited: a 429, or a rejected status on a 200;
 //   - anything else is an error (unknown) and keeps the cooldown.
 //
@@ -123,7 +123,7 @@ func claudeProbeVerdict(auth, updated *Auth, errProbe error, started time.Time, 
 	if len(signals) == 0 {
 		return QuotaVerdict{}, fmt.Errorf("inference probe on %s returned no rate-limit headers", model)
 	}
-	state, reason := claudeSignalsVerdict(signals, windows)
+	state, reason := claudeSignalsVerdict(signals, windows, verdict.ObservedAt)
 	if state == QuotaVerdictUnknown {
 		return QuotaVerdict{}, fmt.Errorf("inference probe on %s: %s", model, reason)
 	}
@@ -133,22 +133,42 @@ func claudeProbeVerdict(auth, updated *Auth, errProbe error, started time.Time, 
 
 // claudeSignalsVerdict judges the unified rate-limit signals of a completed 200.
 // Any rejected window is limited. Allowed needs an allowed unified status and
-// every window in windows (those that set the cooldown) reported as allowed:
-// a 200 alone is not enough, since overage can serve a request while a shared
-// window stays rejected. Anything else is unknown, with the reason.
-func claudeSignalsVerdict(signals map[string]string, windows []string) (QuotaVerdictState, string) {
+// evidence for each window that set the cooldown. Overage can serve a 200
+// while a shared window stays rejected.
+func claudeSignalsVerdict(signals map[string]string, windows []string, now time.Time) (QuotaVerdictState, string) {
 	if hasRejectedClaudeUnifiedSignals(signals) {
 		return QuotaVerdictLimited, ""
 	}
-	if status := signals["Anthropic-Ratelimit-Unified-Status"]; !claudeUnifiedStatusAllows(status) {
+	if status := signals["Anthropic-Ratelimit-Unified-Status"]; !isAllowedClaudeWindowStatus(status) {
 		return QuotaVerdictUnknown, fmt.Sprintf("unified status %q", status)
 	}
 	for _, window := range windows {
-		if status := signals[claudeUnifiedWindowHeader(window, "status")]; !claudeUnifiedStatusAllows(status) {
-			return QuotaVerdictUnknown, fmt.Sprintf("window %s that set the cooldown reported %q", window, status)
+		status := signals[claudeUnifiedWindowHeader(window, "status")]
+		if isAllowedClaudeWindowStatus(status) || (window == claudeWindow5h && claudeWeeklyOnlyAllowed(signals, now)) {
+			continue
 		}
+		return QuotaVerdictUnknown, fmt.Sprintf("window %s that set the cooldown reported %q", window, status)
 	}
 	return QuotaVerdictAllowed, ""
+}
+
+// After an upgrade Claude can drop the five-hour window altogether. Require
+// the weekly allowance to explain the entire unified claim. A missing status
+// alone, a partial five-hour window or a reply served on overage proves nothing.
+func claudeWeeklyOnlyAllowed(signals map[string]string, now time.Time) bool {
+	if !strings.EqualFold(strings.TrimSpace(signals["Anthropic-Ratelimit-Unified-Representative-Claim"]), "seven_day") ||
+		!isAllowedClaudeWindowStatus(signals[claudeUnifiedWindowHeader(claudeWindow7d, "status")]) ||
+		!isClaudeUtilizationBelowCap(signals[claudeUnifiedWindowHeader(claudeWindow7d, "utilization")]) {
+		return false
+	}
+	for key := range signals {
+		if strings.HasPrefix(key, "Anthropic-Ratelimit-Unified-5h-") {
+			return false
+		}
+	}
+	weekly := strings.TrimSpace(signals[claudeUnifiedWindowHeader(claudeWindow7d, "reset")])
+	reset, ok := epochQuotaReset(weekly, now)
+	return ok && reset.After(now) && weekly == strings.TrimSpace(signals["Anthropic-Ratelimit-Unified-Reset"])
 }
 
 // claudeProbeCompleted reports whether VerifyInference's error still means the
@@ -174,15 +194,6 @@ func claudeProbeCompleted(auth, updated *Auth, errProbe error) bool {
 		return updated.CredentialVersion == auth.CredentialVersion && updated.RegistrationEpoch == auth.RegistrationEpoch
 	}
 	return false
-}
-
-func claudeUnifiedStatusAllows(status string) bool {
-	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "allowed", "allowed_warning":
-		return true
-	default:
-		return false
-	}
 }
 
 // claudeCooldownRejectedWindows returns the unified windows whose rejection set

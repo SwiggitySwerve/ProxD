@@ -13,7 +13,7 @@ Upstream endpoints (credential = x-api-key, or the Authorization bearer token):
 
 Admin endpoints:
   POST   /admin/scenario  {"credential", "mode", "percent", "reset_in", "reset_at", "retry_after"}
-         mode: allowed | warning | rejected-7d | rejected-5h | rejected-7d_oi | lift
+         mode: allowed | allowed-weekly | warning | rejected-7d | rejected-5h | rejected-7d_oi | lift
   GET    /admin/state     current scenario per credential
   GET    /admin/log       request log; filter with ?credential=
   DELETE /admin/log       clear the request log
@@ -33,7 +33,7 @@ LOG = []
 SEQ = [0]
 
 REJECTED_MODES = ("rejected-7d", "rejected-5h", "rejected-7d_oi")
-MODES = ("allowed", "warning") + REJECTED_MODES + ("lift",)
+MODES = ("allowed", "allowed-weekly", "warning") + REJECTED_MODES + ("lift",)
 DEFAULT_RESET_IN = 7200
 
 
@@ -58,7 +58,7 @@ def set_scenario(body):
                 reset_at = int(time.time()) + int(body.get("reset_in", DEFAULT_RESET_IN))
             cur = {
                 "mode": mode,
-                "percent": int(body.get("percent", 85 if mode == "warning" else 100)),
+                "percent": int(body.get("percent", {"warning": 85, "allowed-weekly": 57}.get(mode, 100))),
                 "reset_at": int(reset_at),
                 "retry_after": body.get("retry_after"),
             }
@@ -76,6 +76,18 @@ def claude_headers(sc):
     unified = "allowed"
     unified_reset = d7_reset
     claim = "five_hour"
+    if mode == "allowed-weekly":
+        # After a plan change the former five-hour window can vanish entirely.
+        return [
+            ("anthropic-ratelimit-unified-status", "allowed"),
+            ("anthropic-ratelimit-unified-reset", str(sc["reset_at"])),
+            ("anthropic-ratelimit-unified-representative-claim", "seven_day"),
+            ("anthropic-ratelimit-unified-7d-status", "allowed"),
+            ("anthropic-ratelimit-unified-7d-utilization", str(sc["percent"] / 100.0)),
+            ("anthropic-ratelimit-unified-7d-reset", str(sc["reset_at"])),
+            ("anthropic-ratelimit-unified-overage-status", "rejected"),
+            ("anthropic-ratelimit-unified-overage-disabled-reason", "org_level_disabled"),
+        ]
     if mode == "warning":
         s7 = unified = "allowed_warning"
         u7 = sc["percent"] / 100.0

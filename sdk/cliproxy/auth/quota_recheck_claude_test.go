@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -113,6 +114,14 @@ func claudeHeaders(kv ...string) http.Header {
 }
 
 var (
+	claudeRejected5h = claudeHeaders(
+		"Anthropic-Ratelimit-Unified-Status", "rejected",
+		"Anthropic-Ratelimit-Unified-Representative-Claim", "five_hour",
+		"Anthropic-Ratelimit-Unified-5h-Status", "rejected",
+		"Anthropic-Ratelimit-Unified-5h-Utilization", "1.02",
+		"Anthropic-Ratelimit-Unified-7d-Status", "allowed",
+		"Anthropic-Ratelimit-Unified-Overage-Status", "rejected",
+	)
 	claudeRejected7d = claudeHeaders(
 		"Anthropic-Ratelimit-Unified-Status", "rejected",
 		"Anthropic-Ratelimit-Unified-7d-Status", "rejected",
@@ -125,6 +134,20 @@ var (
 	)
 )
 
+func claudeWeeklyOnlyHeaders(now time.Time) http.Header {
+	reset := strconv.FormatInt(now.Add(4*24*time.Hour).Unix(), 10)
+	return claudeHeaders(
+		"Anthropic-Ratelimit-Unified-Status", "allowed",
+		"Anthropic-Ratelimit-Unified-Representative-Claim", "seven_day",
+		"Anthropic-Ratelimit-Unified-7d-Status", "allowed",
+		"Anthropic-Ratelimit-Unified-7d-Utilization", "0.57",
+		"Anthropic-Ratelimit-Unified-7d-Reset", reset,
+		"Anthropic-Ratelimit-Unified-Reset", reset,
+		"Anthropic-Ratelimit-Unified-Overage-Status", "rejected",
+		"Anthropic-Ratelimit-Unified-Overage-Disabled-Reason", "org_level_disabled",
+	)
+}
+
 const (
 	claudeTestHaiku = "claude-haiku-test"
 	claudeTestOpus  = "claude-opus-test"
@@ -134,6 +157,11 @@ const (
 // credential-scoped 7d rejection (2h ahead) and returns the manager, the fake
 // executor and a fake clock driving the recheck schedule.
 func newClaudeRecheckManager(t *testing.T, mode internalconfig.QuotaReconcileMode) (*Manager, *claudeProbeExecutor, *fakeClock) {
+	t.Helper()
+	return newClaudeRecheckManagerWithRejection(t, mode, claudeRejected7d)
+}
+
+func newClaudeRecheckManagerWithRejection(t *testing.T, mode internalconfig.QuotaReconcileMode, headers http.Header) (*Manager, *claudeProbeExecutor, *fakeClock) {
 	t.Helper()
 	const id = "claude-recheck"
 	registry.GetGlobalRegistry().RegisterClient(id, "claude", []*registry.ModelInfo{{ID: claudeTestOpus}, {ID: claudeTestHaiku}})
@@ -146,7 +174,7 @@ func newClaudeRecheckManager(t *testing.T, mode internalconfig.QuotaReconcileMod
 	if _, err := manager.Register(context.Background(), &Auth{ID: id, Provider: "claude", Status: StatusActive}); err != nil {
 		t.Fatalf("register: %v", err)
 	}
-	coolClaude(t, manager, id, 2*time.Hour)
+	coolClaudeWithHeaders(t, manager, id, claudeTestOpus, 2*time.Hour, headers)
 	clock := &fakeClock{t: time.Now()}
 	manager.quotaReconcile.schedule.clock = clock.now
 	return manager, exec, clock
@@ -155,10 +183,15 @@ func newClaudeRecheckManager(t *testing.T, mode internalconfig.QuotaReconcileMod
 // coolClaude records a real credential-scoped 7d rejection through MarkResult.
 func coolClaude(t *testing.T, manager *Manager, id string, retry time.Duration) {
 	t.Helper()
+	coolClaudeWithHeaders(t, manager, id, claudeTestOpus, retry, claudeRejected7d)
+}
+
+func coolClaudeWithHeaders(t *testing.T, manager *Manager, id, model string, retry time.Duration, headers http.Header) {
+	t.Helper()
 	ctx := internallogging.WithFreshResponseHeadersHolder(context.Background())
-	internallogging.SetResponseHeaders(ctx, claudeRejected7d)
+	internallogging.SetResponseHeaders(ctx, headers)
 	manager.MarkResult(ctx, Result{
-		AuthID: id, Provider: "claude", Model: claudeTestOpus, RouteModel: claudeTestOpus,
+		AuthID: id, Provider: "claude", Model: model, RouteModel: model,
 		Error:      &Error{HTTPStatus: http.StatusTooManyRequests, Message: "rejected"},
 		RetryAfter: &retry, CredentialScope: true,
 	})
@@ -199,6 +232,141 @@ func TestClaudeRecheckClearModeClearsOnAllowedHeaders(t *testing.T) {
 	}
 	if exec.usageCount() != 0 {
 		t.Fatalf("usage snapshot calls = %d, want 0 (the verdict was due anyway)", exec.usageCount())
+	}
+}
+
+func TestClaudeRecheckWeeklyOnlyAfterFiveHourRejection(t *testing.T) {
+	for _, tc := range []struct {
+		name                               string
+		mode                               internalconfig.QuotaReconcileMode
+		cutOff, newerRejection, wantCooled bool
+	}{
+		{name: "completed", mode: internalconfig.QuotaReconcileClear},
+		{name: "token budget", mode: internalconfig.QuotaReconcileClear, cutOff: true},
+		{name: "observe", mode: internalconfig.QuotaReconcileObserve, wantCooled: true},
+		{name: "new 429", mode: internalconfig.QuotaReconcileClear, newerRejection: true, wantCooled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager, exec, clock := newClaudeRecheckManagerWithRejection(t, tc.mode, claudeRejected5h)
+			exec.headers = claudeWeeklyOnlyHeaders(clock.now())
+			if tc.newerRejection {
+				exec.during = func() { coolClaude(t, manager, "claude-recheck", 4*time.Hour) }
+			}
+			manager.reconcileQuotaCooldowns(context.Background())
+			if exec.inferCount() != 1 || claudeCooled(t, manager) != tc.wantCooled {
+				t.Fatalf("probes=%d cooled=%v, want one probe and cooled=%v", exec.inferCount(), claudeCooled(t, manager), tc.wantCooled)
+			}
+		})
+	}
+}
+
+func TestClaudeExplicitVerificationRechecksCredentialQuota(t *testing.T) {
+	for _, tc := range []struct {
+		name                                                   string
+		mode                                                   internalconfig.QuotaReconcileMode
+		incomplete, missingEvidence, newerRejection, wantClear bool
+	}{
+		{name: "upgraded", mode: internalconfig.QuotaReconcileClear, wantClear: true},
+		{name: "observe", mode: internalconfig.QuotaReconcileObserve},
+		{name: "off", mode: internalconfig.QuotaReconcileOff},
+		{name: "incomplete", mode: internalconfig.QuotaReconcileClear, incomplete: true},
+		{name: "partial headers", mode: internalconfig.QuotaReconcileClear, missingEvidence: true},
+		{name: "new rejection", mode: internalconfig.QuotaReconcileClear, newerRejection: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager, exec, clock := newClaudeRecheckManagerWithRejection(t, tc.mode, claudeRejected5h)
+			exec.headers = claudeWeeklyOnlyHeaders(clock.now())
+			exec.cutOff = tc.incomplete
+			if tc.missingEvidence {
+				exec.headers.Del("Anthropic-Ratelimit-Unified-7d-Status")
+			}
+			if tc.newerRejection {
+				exec.during = func() { coolClaude(t, manager, "claude-recheck", 4*time.Hour) }
+			}
+			updated, err := manager.VerifyInferenceAndReconcileQuota(context.Background(), "claude-recheck", claudeTestOpus)
+			if tc.wantClear && (err != nil || updated == nil || !updated.InferenceVerified || updated.Quota.Exceeded) {
+				t.Fatalf("expected a verified, routable account, error=%v", err)
+			}
+			if exec.inferCount() != 1 || claudeCooled(t, manager) == tc.wantClear {
+				t.Fatalf("probes=%d cooled=%v, want one probe and cleared=%v", exec.inferCount(), claudeCooled(t, manager), tc.wantClear)
+			}
+		})
+	}
+}
+
+func TestClaudeExplicitVerificationPreservesIndependentModelFailure(t *testing.T) {
+	for _, during := range []bool{false, true} {
+		t.Run("during="+strconv.FormatBool(during), func(t *testing.T) {
+			manager, exec, clock := newClaudeRecheckManagerWithRejection(t, internalconfig.QuotaReconcileClear, claudeRejected5h)
+			exec.headers = claudeWeeklyOnlyHeaders(clock.now())
+			failHaiku := func() {
+				manager.MarkResult(context.Background(), Result{
+					AuthID: "claude-recheck", Provider: "claude", Model: claudeTestHaiku,
+					Error: &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "unavailable"},
+				})
+			}
+			if during {
+				exec.during = failHaiku
+			} else {
+				failHaiku()
+			}
+			updated, _ := manager.VerifyInferenceAndReconcileQuota(context.Background(), "claude-recheck", claudeTestOpus)
+			if !isModelStateActiveCooldown(existingModelState(updated, claudeTestHaiku), time.Now()) {
+				t.Fatal("verification on Opus erased a separate Haiku failure")
+			}
+		})
+	}
+}
+
+func TestClaudeRecheckMissingFiveHourStatusNeedsConsistentWeeklyEvidence(t *testing.T) {
+	const prefix = "Anthropic-Ratelimit-Unified-"
+	for _, tc := range []struct{ field, value string }{
+		{"Representative-Claim", ""}, {"Representative-Claim", "overage"},
+		{"Status", "rejected"}, {"Status", ""},
+		{"7d-Status", ""}, {"7d-Status", "rejected"},
+		{"7d-Utilization", ""}, {"7d-Utilization", "NaN"}, {"7d-Utilization", "1"},
+		{"7d-Reset", ""}, {"Reset", ""}, {"Reset", "invalid"},
+		{"5h-Utilization", "0.99"}, {"5h-Reset", "1"}, {"5h-Status", "unknown"},
+		{"5h-Status", "rejected"}, {"7d-Sonnet-Status", "rejected"},
+	} {
+		t.Run(tc.field+"="+tc.value, func(t *testing.T) {
+			manager, exec, clock := newClaudeRecheckManagerWithRejection(t, internalconfig.QuotaReconcileClear, claudeRejected5h)
+			exec.headers = claudeWeeklyOnlyHeaders(clock.now())
+			if tc.value == "" {
+				exec.headers.Del(prefix + tc.field)
+			} else {
+				exec.headers.Set(prefix+tc.field, tc.value)
+			}
+			manager.reconcileQuotaCooldowns(context.Background())
+			if !claudeCooled(t, manager) {
+				t.Fatal("cleared without a consistent weekly-only response")
+			}
+		})
+	}
+}
+
+func TestClaudeWeeklyOnlyEvidenceMustBeCurrentAndCoverAllRejectedWindows(t *testing.T) {
+	now := time.Now()
+	const prefix = "Anthropic-Ratelimit-Unified-"
+	for _, tc := range []struct {
+		name            string
+		weekly, unified time.Duration
+		windows         []string
+	}{
+		{"expired", -time.Second, -time.Second, []string{"5h"}},
+		{"out of range", 365 * 24 * time.Hour, 365 * 24 * time.Hour, []string{"5h"}},
+		{"different resets", time.Hour, 2 * time.Hour, []string{"5h"}},
+		{"other missing window", time.Hour, time.Hour, []string{"5h", "7d_oi"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			headers := claudeWeeklyOnlyHeaders(now)
+			headers.Set(prefix+"7d-Reset", strconv.FormatInt(now.Add(tc.weekly).Unix(), 10))
+			headers.Set(prefix+"Reset", strconv.FormatInt(now.Add(tc.unified).Unix(), 10))
+			state, _ := claudeSignalsVerdict(collectQuotaSignals("claude", headers), tc.windows, now)
+			if state != QuotaVerdictUnknown {
+				t.Fatalf("verdict=%s, want unknown", state)
+			}
+		})
 	}
 }
 

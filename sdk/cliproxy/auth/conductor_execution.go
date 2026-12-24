@@ -1133,9 +1133,12 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 	}
 	attempted := make(map[string]struct{})
 	allCooled := newAllCooledRound(defaultRequestRetry, retryRound)
+	defer allCooled.releaseTrial()
 	var lastErr error
 	var upstreamErr error
 	for {
+		allCooled.releaseTrial()
+		allCooled.beforePick = m.quotaReconcile.allCooled.completed.Load()
 		if maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials {
 			if lastErr != nil {
 				return cliproxyexecutor.Response{}, allCooled.errOr(preferredExecutionAttemptError(lastErr, upstreamErr))
@@ -1153,7 +1156,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 		if errPick == nil {
 			updateInFlightScopeProvider(ctx, provider)
 		}
-		var trial *allCooledTrial
+		var trial *quotaTrial
 		if errPick != nil {
 			finalErr := errPick
 			if shouldReturnLastErrorOnPickFailure(homeMode, lastErr, errPick) {
@@ -1363,7 +1366,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				continue
 			}
 			m.MarkResult(execCtx, result)
-			m.finishAllCooledTrial(execCtx, trial, resp.Headers)
+			m.finishQuotaTrial(execCtx, trial, resp.Headers)
 			attemptAliasResult := resolveAttemptAliasResult(routing, auth, routeModel, upstreamModel, aliasResult)
 			rewriteForceMappedResponse(&resp, attemptAliasResult)
 			return resp, nil
@@ -1699,10 +1702,13 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 	homeSameAuthRetryPending := false
 	attempted := make(map[string]struct{})
 	allCooled := newAllCooledRound(defaultRequestRetry, retryRound)
+	defer allCooled.releaseTrial()
 	var lastErr error
 	var upstreamErr error
 	var roundTiming homeRetryRoundTiming
 	for {
+		allCooled.releaseTrial()
+		allCooled.beforePick = m.quotaReconcile.allCooled.completed.Load()
 		allowSameAuthRetry := homeMode && homeSameAuthRetryPending && lastHomeAuthID != "" && homeSameAuthRetries[lastHomeAuthID] == 0
 		if maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials && !allowSameAuthRetry {
 			if lastErr != nil {
@@ -1740,7 +1746,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				updateInFlightScopeProvider(ctx, provider)
 			}
 		}
-		var trial *allCooledTrial
+		var trial *quotaTrial
 		// A scheduler plugin reject skips the recheck round: no trial may route
 		// around it, and the block below returns it with the round-ended marker.
 		if errPick != nil && !homeMode && !isSchedulerRejectError(errPick) {
@@ -2123,7 +2129,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 		if trial != nil {
 			// The stream has delivered its first payload, so upstream accepted
 			// the request and its headers are final.
-			m.finishAllCooledTrial(execCtx, trial, streamResult.Headers)
+			m.finishQuotaTrial(execCtx, trial, streamResult.Headers)
 		}
 		return streamResult, nil
 	}
@@ -3349,10 +3355,21 @@ func syncMetadataSessionToContext(ctx context.Context, metadata map[string]any) 
 	return util.WithSessionID(ctx, clientMeta.SessionID)
 }
 
-// VerifyInference performs an operator-triggered, account-pinned inference verification
+// VerifyInference performs an account-pinned inference verification
 // using an isolated session and minimal non-user prompt/token budget. It never falls back
 // to another credential and requires a completed response before marking InferenceVerified.
 func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth, error) {
+	return m.verifyInference(ctx, id, model, false)
+}
+
+// VerifyInferenceAndReconcileQuota lets an explicit verification also check
+// the pinned credential's cooldown. Scheduled probes apply their own verdict
+// and use VerifyInference to avoid applying the same result twice.
+func (m *Manager) VerifyInferenceAndReconcileQuota(ctx context.Context, id, model string) (*Auth, error) {
+	return m.verifyInference(ctx, id, model, true)
+}
+
+func (m *Manager) verifyInference(ctx context.Context, id, model string, reconcileQuota bool) (*Auth, error) {
 	if m == nil {
 		return nil, &Error{Code: "manager_unavailable", Message: "auth manager is not initialized", HTTPStatus: http.StatusServiceUnavailable}
 	}
@@ -3420,6 +3437,40 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 	credVersion := auth.CredentialVersion
 	regEpoch := auth.RegistrationEpoch
 
+	var trial *quotaTrial
+	if reconcileQuota {
+		trial = m.verificationQuotaTrial(auth, routeModel)
+	}
+	markCompleted := func() (*Auth, error) {
+		// MarkResult deliberately retains live credential cooldowns. Only a
+		// completed, explicitly requested verification may release this one first.
+		if trial != nil {
+			m.finishQuotaTrial(execCtx, trial, logging.GetResponseHeaders(execCtx))
+		}
+		m.MarkResult(execCtx, Result{
+			AuthID:            auth.ID,
+			Provider:          provider,
+			Model:             stateModel,
+			RouteModel:        routeModel,
+			Success:           true,
+			CompletedResponse: true,
+			Options:           opts,
+			AccessToken:       accessToken,
+			RefreshToken:      authRefreshToken(auth),
+			CredentialVersion: credVersion,
+			RegistrationEpoch: regEpoch,
+			ExecutionSeq:      executionSeq,
+		})
+		updated, okUpdated := m.GetByID(auth.ID)
+		if !okUpdated || updated == nil {
+			return nil, &Error{Code: "auth_not_found", Message: "credential was removed during verification", HTTPStatus: http.StatusConflict}
+		}
+		if updated.CredentialVersion != credVersion || updated.RegistrationEpoch != regEpoch || !updated.InferenceVerified {
+			return updated, &Error{Code: "credential_superseded", Message: "credential was replaced during verification; re-run verification for the new credential", HTTPStatus: http.StatusConflict}
+		}
+		return updated, nil
+	}
+
 	streamRes, errStream := executor.ExecuteStream(execCtx, auth, req, opts)
 	if errStream != nil {
 		rerr := resultErrorFromError(errStream)
@@ -3456,28 +3507,7 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 				updated, _ := m.GetByID(auth.ID)
 				return updated, incompleteErr
 			}
-			m.MarkResult(execCtx, Result{
-				AuthID:            auth.ID,
-				Provider:          provider,
-				Model:             stateModel,
-				RouteModel:        routeModel,
-				Success:           true,
-				CompletedResponse: true,
-				Options:           opts,
-				AccessToken:       accessToken,
-				RefreshToken:      authRefreshToken(auth),
-				CredentialVersion: credVersion,
-				RegistrationEpoch: regEpoch,
-				ExecutionSeq:      executionSeq,
-			})
-			updated, okUpdated := m.GetByID(auth.ID)
-			if !okUpdated || updated == nil {
-				return nil, &Error{Code: "auth_not_found", Message: "credential was removed during verification", HTTPStatus: http.StatusConflict}
-			}
-			if updated.CredentialVersion != credVersion || updated.RegistrationEpoch != regEpoch || !updated.InferenceVerified {
-				return updated, &Error{Code: "credential_superseded", Message: "credential was replaced during verification; re-run verification for the new credential", HTTPStatus: http.StatusConflict}
-			}
-			return updated, nil
+			return markCompleted()
 		}
 		if rerr != nil {
 			rerr.Message = sanitizeRenewalMessage(rerr.Message)
@@ -3554,26 +3584,5 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 		updated, _ := m.GetByID(auth.ID)
 		return updated, incompleteErr
 	}
-	m.MarkResult(execCtx, Result{
-		AuthID:            auth.ID,
-		Provider:          provider,
-		Model:             stateModel,
-		RouteModel:        routeModel,
-		Success:           true,
-		CompletedResponse: true,
-		Options:           opts,
-		AccessToken:       accessToken,
-		RefreshToken:      authRefreshToken(auth),
-		CredentialVersion: credVersion,
-		RegistrationEpoch: regEpoch,
-		ExecutionSeq:      executionSeq,
-	})
-	updated, okUpdated := m.GetByID(auth.ID)
-	if !okUpdated || updated == nil {
-		return nil, &Error{Code: "auth_not_found", Message: "credential was removed during verification", HTTPStatus: http.StatusConflict}
-	}
-	if updated.CredentialVersion != credVersion || updated.RegistrationEpoch != regEpoch || !updated.InferenceVerified {
-		return updated, &Error{Code: "credential_superseded", Message: "credential was replaced during verification; re-run verification for the new credential", HTTPStatus: http.StatusConflict}
-	}
-	return updated, nil
+	return markCompleted()
 }
