@@ -101,7 +101,7 @@ curl $M/admin/log?credential=sk-staging-fake-claude-a   # request log
 curl -X POST $M/admin/reset                              # clear scenarios and log
 ```
 
-Modes: `allowed`, `warning` (with `percent`), `rejected-7d`, `rejected-5h`,
+Modes: `allowed`, `allowed-weekly` (Claude without a five-hour window), `warning` (with `percent`), `rejected-7d`, `rejected-5h`,
 `rejected-7d_oi`, `lift` (rejected becomes allowed). Optional `reset_in` (seconds) or
 `reset_at` (epoch) and `retry_after`. It serves `POST /v1/messages` (JSON and SSE),
 `/v1/messages/count_tokens`, Codex `POST /responses` (SSE or JSON) and `GET /wham/usage`,
@@ -113,7 +113,13 @@ headers for the active scenario.
 ```bash
 deploy/local/staging/scenarios/cooldown-basic.sh          # ~25s
 deploy/local/staging/scenarios/cooldown-basic.sh --quick  # skips the timing part
+deploy/local/staging/scenarios/claude-five-hour-upgrade.sh
 ```
+
+The upgrade scenario enables Claude reconciliation in the rendered staging config.
+It checks that one session can switch to B on A's five-hour 429, switch back when B
+runs out and A has a weekly-only allowance, and immediately use A again. Run
+`staging/up.sh` to restore the standard staging configuration.
 
 `scenarios/connect-check.sh` exercises `sidecars/connect/proxd-connect` (verify, listing,
 exporter check, and the login start/poll/cancel; a completed OAuth login is not covered).

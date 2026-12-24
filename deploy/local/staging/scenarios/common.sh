@@ -43,6 +43,7 @@ restart_proxy() {
   ct_exists "$PROXY_CT" || die "$PROXY_CT is not running"
   podman restart "$PROXY_CT" >/dev/null
   wait_http "$(proxy_url)/healthz" 60 || die "proxy did not come back after restart"
+  wait_api_ready "$(proxy_url)" 60 || die "proxy did not finish loading credentials"
 }
 
 require_stack() {

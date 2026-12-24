@@ -610,7 +610,7 @@ func (h *Handler) VerifyAuthFileV8(c *gin.Context) {
 		return
 	}
 
-	updated, errVerify := h.authManager.VerifyInference(c.Request.Context(), targetAuth.ID, model)
+	updated, errVerify := h.authManager.VerifyInferenceAndReconcileQuota(c.Request.Context(), targetAuth.ID, model)
 	var entry gin.H
 	if updated != nil {
 		entry = h.buildAuthFileEntry(updated, authFileQuotaContext{v8: true})

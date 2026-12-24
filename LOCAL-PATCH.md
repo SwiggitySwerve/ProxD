@@ -137,7 +137,13 @@ short backoff.
   model-level cooling it skips models that have their own cooldown, because a success
   clears that model through `MarkResult`. Allowed needs a 200 whose
   `Anthropic-Ratelimit-Unified-Status` is `allowed` or `allowed_warning`, no window
-  `rejected`, and every window that set the cooldown reported as allowed. The 200 does
+  `rejected`, and every window that set the cooldown reported as allowed. One exception
+  covers a plan upgrade that removes the five-hour limit. When every `5h-*` field has
+  disappeared, the response must name `seven_day` as its representative claim, allow
+  the weekly window, report utilization below 1 and give the same valid future reset
+  for both the weekly window and the unified claim. A response served on overage,
+  partial five-hour data or any other missing blocking window keeps the cooldown.
+  Disabled overage alone does not reject a weekly allowance. The 200 does
   not have to finish: Haiku thinks first, so its reply is always cut off at the 16
   tokens and `VerifyInference` reports `incomplete_response`. For those replies
   `VerifyInference` stores the rate-limit headers itself
@@ -146,6 +152,12 @@ short backoff.
   rejected status is limited; `MarkResult` inside `VerifyInference` re-derives the
   deadline once and the loop adds nothing. Everything else is unknown and keeps the
   cooldown. A clear goes through the same guarded `resetQuota` as Codex.
+- An operator can also use `POST /v8/management/credentials/verify` with a registered
+  model while another credential is healthy. A completed verification in `clear` mode
+  checks the same response headers and can release a credential-wide unified rejection
+  without a second request. An independent model cooldown, an intervening change to the
+  credential or an incomplete verification prevents this clear. Scheduled probes retain
+  their own verdict and can still judge a token-budget cutoff as described above.
 - Usage snapshot (advisory, never clears): `GET /api/oauth/usage` with
   `anthropic-beta: oauth-2025-04-20` through the executor, at most every 10 minutes
   per cooled OAuth credential. A moved reset time (more than 1 minute), a dropped
@@ -190,14 +202,20 @@ quota cooldown whose provider mode is not `off`, never runs while an uncooled ca
 exists, bypasses the per-credential schedule above, and skips Home mode. Providers whose
 registry entry has a `trialVerdict` (Claude) get a half-open trial: the user's own request is sent
 on the cooled credential with the oldest last check, then the next, up to
-`request-retry + 1` trials. A 200 whose `Anthropic-Ratelimit-Unified-Status` is `allowed`
-or `allowed_warning` is served and, in `clear` mode, clears the cooldown (guarded by the
-cooldown identity); `observe` serves it but keeps the cooldown. A 429 goes through
+`request-retry + 1` trials. The client receives a successful trial response. In `clear`
+mode, the same header checks as the Claude adapter above must pass before the hub
+clears the observed cooldown. A newer rejection wins. In `observe` mode the cooldown
+stays in place. A 429 goes through
 `MarkResult` as usual. Other providers with a registered adapter (Codex) get a synchronous
 `Verdict` per cooled credential and then selection runs again. Each credential is rechecked
-at most once per 60s; inside that gap, and when nothing succeeds, the request returns the
-same error it returned before this round existed. Token counting is not covered.
-Tests: `quota_all_cooled_test.go`. Staging: `deploy/local/staging/scenarios/all-cooled-one-lifts.sh`.
+at most once per 60s. If a concurrent request is already checking an eligible credential
+in `clear` mode and no immediate choice remains, selection waits for that trial to finish
+or for the request to be canceled, up to `max-retry-interval` per round. Each caller then
+runs its own selection and inference. A failed trial leaves the original cooldown error
+intact. Token counting is not covered.
+Tests: `quota_all_cooled_test.go`. Staging covers the trial gap in
+`deploy/local/staging/scenarios/all-cooled-one-lifts.sh` and same-session failover and
+immediate reuse after a plan change in `deploy/local/staging/scenarios/claude-five-hour-upgrade.sh`.
 
 ## Quota recheck probe deadlines
 
