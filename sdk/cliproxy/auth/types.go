@@ -417,6 +417,19 @@ type ModelState struct {
 	quotaForceCooldownUntil time.Time `json:"-"`
 	nonQuotaCooldownUntil   time.Time `json:"-"`
 	forceCooldownSeeded     bool      `json:"-"`
+	// transientCooldownUntil equals NextRetryAfter while every failure behind the
+	// live cooldown was a transient upstream failure. Any other value, including
+	// one left behind by a cooldown that has since changed, means it was not.
+	transientCooldownUntil time.Time `json:"-"`
+}
+
+// cooldownIsTransient reports whether the state's cooldown, if it has one, came
+// only from transient upstream failures.
+func (m *ModelState) cooldownIsTransient() bool {
+	if m.NextRetryAfter.IsZero() {
+		return !m.Unavailable
+	}
+	return m.transientCooldownUntil.Equal(m.NextRetryAfter)
 }
 
 func recentRequestBucketID(now time.Time) int64 {

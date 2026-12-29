@@ -181,6 +181,16 @@ type ModelRegistration struct {
 	// SuspendedClientDeadlines records optional expiry deadlines for suspended clients.
 	// Clients without an entry (or with a zero deadline) stay suspended until resumed.
 	SuspendedClientDeadlines map[string]time.Time
+	// TransientSuspendedClients marks the suspended clients whose bounded suspension
+	// was caused only by a transient upstream failure.
+	TransientSuspendedClients map[string]struct{}
+}
+
+// clearSuspension removes every trace of a client's suspension.
+func (registration *ModelRegistration) clearSuspension(clientID string) {
+	delete(registration.SuspendedClients, clientID)
+	delete(registration.SuspendedClientDeadlines, clientID)
+	delete(registration.TransientSuspendedClients, clientID)
 }
 
 // ModelRegistryHook provides optional callbacks for external integrations to track model list changes.
@@ -690,10 +700,7 @@ func (r *ModelRegistry) registerClientLocked(clientID, clientProvider string, mo
 			// bindings with the same provider. Ordinary registration starts fresh.
 			if !preserveState || providerChanged || oldCounts[id] == 0 {
 				delete(reg.QuotaExceededClients, clientID)
-				delete(reg.SuspendedClients, clientID)
-				if reg.SuspendedClientDeadlines != nil {
-					delete(reg.SuspendedClientDeadlines, clientID)
-				}
+				reg.clearSuspension(clientID)
 			}
 			if providerChanged && provider != "" {
 				if _, newlyAdded := addedSet[id]; newlyAdded {
@@ -798,10 +805,7 @@ func (r *ModelRegistry) removeModelRegistration(clientID, modelID, provider stri
 	registration.LastUpdated = now
 	if !preserveState {
 		delete(registration.QuotaExceededClients, clientID)
-		delete(registration.SuspendedClients, clientID)
-		if registration.SuspendedClientDeadlines != nil {
-			delete(registration.SuspendedClientDeadlines, clientID)
-		}
+		registration.clearSuspension(clientID)
 	}
 	if registration.Count < 0 {
 		registration.Count = 0
@@ -1028,8 +1032,12 @@ type ClientModelProjection struct {
 	SuspendReason string
 	// SuspendUntil optionally bounds the suspension in time. Once it passes,
 	// the client counts as available again without requiring re-projection.
-	SuspendUntil  time.Time
-	QuotaExceeded bool
+	SuspendUntil time.Time
+	// TransientUpstream reports that only transient upstream failures caused the
+	// suspension. It affects model discovery, never scheduling, and is ignored
+	// without SuspendUntil.
+	TransientUpstream bool
+	QuotaExceeded     bool
 }
 
 // ApplyClientModelProjections atomically applies model suspension and quota exceeded state for clientID
@@ -1125,8 +1133,18 @@ func (r *ModelRegistry) ApplyClientModelProjections(clientID string, epoch uint6
 			} else {
 				deadlineChanged = !proj.SuspendUntil.IsZero()
 			}
-			if currentReason, ok := registration.SuspendedClients[clientID]; !ok || currentReason != proj.SuspendReason || deadlineChanged {
+			transient := proj.TransientUpstream && !proj.SuspendUntil.IsZero()
+			_, wasTransient := registration.TransientSuspendedClients[clientID]
+			if currentReason, ok := registration.SuspendedClients[clientID]; !ok || currentReason != proj.SuspendReason || deadlineChanged || transient != wasTransient {
 				registration.SuspendedClients[clientID] = proj.SuspendReason
+				if !transient {
+					delete(registration.TransientSuspendedClients, clientID)
+				} else {
+					if registration.TransientSuspendedClients == nil {
+						registration.TransientSuspendedClients = make(map[string]struct{})
+					}
+					registration.TransientSuspendedClients[clientID] = struct{}{}
+				}
 				if proj.SuspendUntil.IsZero() {
 					delete(registration.SuspendedClientDeadlines, clientID)
 				} else {
@@ -1138,10 +1156,7 @@ func (r *ModelRegistry) ApplyClientModelProjections(clientID string, epoch uint6
 		} else {
 			if registration.SuspendedClients != nil {
 				if _, ok := registration.SuspendedClients[clientID]; ok {
-					delete(registration.SuspendedClients, clientID)
-					if registration.SuspendedClientDeadlines != nil {
-						delete(registration.SuspendedClientDeadlines, clientID)
-					}
+					registration.clearSuspension(clientID)
 					registration.LastUpdated = now
 					changed = true
 				}
@@ -1381,10 +1396,8 @@ func (r *ModelRegistry) SuspendClientModel(clientID, modelID, reason string) {
 	if active && !hadDeadline {
 		return
 	}
+	registration.clearSuspension(clientID)
 	registration.SuspendedClients[clientID] = reason
-	if registration.SuspendedClientDeadlines != nil {
-		delete(registration.SuspendedClientDeadlines, clientID)
-	}
 	registration.LastUpdated = now
 	r.invalidateAvailableModelsCacheLocked()
 	if reason != "" {
@@ -1413,10 +1426,7 @@ func (r *ModelRegistry) ResumeClientModel(clientID, modelID string) {
 	if _, ok := registration.SuspendedClients[clientID]; !ok {
 		return
 	}
-	delete(registration.SuspendedClients, clientID)
-	if registration.SuspendedClientDeadlines != nil {
-		delete(registration.SuspendedClientDeadlines, clientID)
-	}
+	registration.clearSuspension(clientID)
 	registration.LastUpdated = r.now()
 	r.invalidateAvailableModelsCacheLocked()
 	log.Debugf("Resumed client %s for model %s", clientID, modelID)
@@ -1611,6 +1621,46 @@ func modelRegistrationAvailability(registration *ModelRegistration, now time.Tim
 
 	available := effectiveClients > 0 || (availableClients > 0 && (expiredClients > 0 || cooldownSuspended > 0) && otherSuspended == 0)
 	return available, expiresAt
+}
+
+// hasTransientSuspension reports whether a client that registered the model is
+// suspended only until a transient upstream failure cools down.
+func hasTransientSuspension(registration *ModelRegistration, now time.Time) bool {
+	if registration == nil || registration.Count <= 0 {
+		return false
+	}
+	for clientID := range registration.TransientSuspendedClients {
+		if _, deadline, active := clientSuspensionActive(registration, clientID, now); active && !deadline.IsZero() {
+			return true
+		}
+	}
+	return false
+}
+
+// GetDiscoverableModels returns the models GetAvailableModels lists plus the
+// registered models that a transient upstream cooldown currently makes
+// unavailable. Use it only for catalogs that clients cache: a model missing for
+// the length of a cooldown would stay missing in the client. It says nothing
+// about whether a request can be scheduled now, and it is built from the live
+// registrations on every call.
+func (r *ModelRegistry) GetDiscoverableModels(handlerType string) []map[string]any {
+	now := r.now()
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
+
+	models := make([]map[string]any, 0, len(r.models))
+	for _, registration := range r.models {
+		if registration == nil {
+			continue
+		}
+		if available, _ := modelRegistrationAvailability(registration, now); !available && !hasTransientSuspension(registration, now) {
+			continue
+		}
+		if model := r.convertModelToMap(registration.Info, handlerType); model != nil {
+			models = append(models, model)
+		}
+	}
+	return models
 }
 
 // GetAvailableModelInfos returns cloned metadata for all currently available models.
@@ -2136,8 +2186,7 @@ func (r *ModelRegistry) CleanupExpiredQuotas() {
 		}
 		for clientID, deadline := range registration.SuspendedClientDeadlines {
 			if !deadline.IsZero() && !now.Before(deadline) {
-				delete(registration.SuspendedClientDeadlines, clientID)
-				delete(registration.SuspendedClients, clientID)
+				registration.clearSuspension(clientID)
 				invalidated = true
 				log.Debugf("Cleaned up expired suspension for model %s, client %s", modelID, clientID)
 			}

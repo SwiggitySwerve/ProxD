@@ -588,6 +588,7 @@ func (m *Manager) restoreCooldownRecordLocked(record CooldownStateRecord, now ti
 		forceCooldownUntil:      recordModelForceUntil,
 		quotaForceCooldownUntil: recordQuotaForceUntil,
 		nonQuotaCooldownUntil:   recordNonQuotaUntil,
+		transientCooldownUntil:  record.TransientCooldownUntil,
 		forceCooldownSeeded:     true,
 	})
 	auth.forceCooldownSeeded = true
@@ -1262,7 +1263,8 @@ func cooldownStateRecordEqual(a, b CooldownStateRecord) bool {
 	if a.ForceCooldownEvaluated != b.ForceCooldownEvaluated ||
 		!a.ForceCooldownUntil.Equal(b.ForceCooldownUntil) ||
 		!a.CredQuotaForceCooldownUntil.Equal(b.CredQuotaForceCooldownUntil) ||
-		!a.CredentialRetryAfter.Equal(b.CredentialRetryAfter) {
+		!a.CredentialRetryAfter.Equal(b.CredentialRetryAfter) ||
+		!a.TransientCooldownUntil.Equal(b.TransientCooldownUntil) {
 		return false
 	}
 	return maps.Equal(a.CooldownSignals, b.CooldownSignals)
@@ -1357,6 +1359,10 @@ func modelCooldownStateRecord(auth *Auth, model string, state *ModelState, now t
 	if state.nonQuotaCooldownUntil.After(now) {
 		modelNonQuotaUntil = state.nonQuotaCooldownUntil
 	}
+	var modelTransientUntil time.Time
+	if state.cooldownIsTransient() {
+		modelTransientUntil = state.NextRetryAfter
+	}
 	return CooldownStateRecord{
 		Provider:                strings.TrimSpace(auth.Provider),
 		AuthID:                  auth.ID,
@@ -1373,6 +1379,7 @@ func modelCooldownStateRecord(auth *Auth, model string, state *ModelState, now t
 		QuotaForceCooldownUntil: modelQuotaForceUntil,
 		ForceCooldownEvaluated:  true,
 		NonQuotaCooldownUntil:   modelNonQuotaUntil,
+		TransientCooldownUntil:  modelTransientUntil,
 	}, true
 }
 
@@ -1621,6 +1628,8 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 					state.Status = StatusError
 					state.UpdatedAt = now
 					prevModelRetryAfter := state.NextRetryAfter
+					prevCooldownTransient := !prevModelRetryAfter.After(now) || state.cooldownIsTransient()
+					transientUpstream := false
 					prevModelForceUntil := state.forceCooldownUntil
 					prevModelQuota := cooldownFieldsOf(state.Quota)
 					prevModelQuotaSignals := maps.Clone(state.Quota.cooldownSignals)
@@ -1675,6 +1684,7 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 						// is written and the quota exponential backoff never moves;
 						// a still-live genuine quota deadline is left untouched and
 						// keeps blocking through the generic retry branches below.
+						transientUpstream = true
 						next := transientRateLimitRetryAfter(now, result.RetryAfter, disableCooling)
 						ownModelNonQuotaDeadline = next
 						if isForceResult {
@@ -1769,6 +1779,7 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 								cooldownSignals: cooldownSignals,
 							})
 						case 408, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526:
+							transientUpstream = true
 							state.NextRetryAfter = recoverableFailureRetryAfterWithHint(now, result.RetryAfter, disableCooling)
 							state.Unavailable = !state.NextRetryAfter.IsZero()
 						default:
@@ -1830,6 +1841,10 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 					// clears the deadline.
 					if !state.NextRetryAfter.IsZero() && prevModelRetryAfter.After(state.NextRetryAfter) && prevModelRetryAfter.After(now) {
 						state.NextRetryAfter = prevModelRetryAfter
+					}
+					state.transientCooldownUntil = time.Time{}
+					if transientUpstream && prevCooldownTransient {
+						state.transientCooldownUntil = state.NextRetryAfter
 					}
 					state.cooldownRecordedSeq = m.currentExecutionSeq()
 					if isTOSViolationResultError(result.Error) {
@@ -2301,6 +2316,9 @@ func mergeModelState(target, source *ModelState) *ModelState {
 	if source.nonQuotaCooldownUntil.After(merged.nonQuotaCooldownUntil) {
 		merged.nonQuotaCooldownUntil = source.nonQuotaCooldownUntil
 	}
+	if target.cooldownIsTransient() && source.cooldownIsTransient() {
+		merged.transientCooldownUntil = merged.NextRetryAfter
+	}
 	merged.forceCooldownSeeded = target.forceCooldownSeeded || source.forceCooldownSeeded
 	if merged.StatusMessage == "" {
 		merged.StatusMessage = fallback.StatusMessage
@@ -2334,6 +2352,7 @@ func resetModelState(state *ModelState, now time.Time) {
 	state.forceCooldownUntil = time.Time{}
 	state.quotaForceCooldownUntil = time.Time{}
 	state.nonQuotaCooldownUntil = time.Time{}
+	state.transientCooldownUntil = time.Time{}
 	state.UpdatedAt = now
 }
 

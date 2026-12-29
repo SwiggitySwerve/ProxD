@@ -334,6 +334,8 @@ func (m *Manager) clientModelProjectionForAuth(auth *Auth, routeModel string, no
 		Suspended:     isSuspended,
 		SuspendReason: suspendReason,
 		SuspendUntil:  suspendUntil,
+		TransientUpstream: stateSuspended && !openEnded && !isQuotaExceeded &&
+			state.cooldownIsTransient() && suspendUntil.Equal(state.NextRetryAfter),
 		QuotaExceeded: isQuotaExceeded,
 	}
 }
