@@ -6,6 +6,7 @@ package registry
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -1649,7 +1650,9 @@ func (r *ModelRegistry) GetDiscoverableModels(handlerType string) []map[string]a
 	defer r.mutex.RUnlock()
 
 	models := make([]map[string]any, 0, len(r.models))
-	for _, registration := range r.models {
+	// Codex sorts by priority and preserves input order for ties.
+	for _, id := range slices.Sorted(maps.Keys(r.models)) {
+		registration := r.models[id]
 		if registration == nil {
 			continue
 		}

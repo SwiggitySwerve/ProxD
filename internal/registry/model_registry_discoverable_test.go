@@ -120,3 +120,14 @@ func TestGetDiscoverableModelsAfterTransientDeadline(t *testing.T) {
 		t.Fatal("forbidden model is discoverable after an earlier transient cooldown")
 	}
 }
+
+func TestGetDiscoverableModelsOrdersEqualPriorityModelsByID(t *testing.T) {
+	r := newTestModelRegistry()
+	r.RegisterClient("a", "codex", []*ModelInfo{{ID: "zulu"}, {ID: "bravo"}, {ID: "alpha"}})
+	for range 10 {
+		got := r.GetDiscoverableModels("openai")
+		if len(got) != 3 || got[0]["id"] != "alpha" || got[1]["id"] != "bravo" || got[2]["id"] != "zulu" {
+			t.Fatalf("expected stable model ID ordering, got %v", got)
+		}
+	}
+}
