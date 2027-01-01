@@ -3,9 +3,14 @@ package auth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 )
 
 func TestIsCloudflareChallengeErrorMessage_ExcludesOriginErrors(t *testing.T) {
@@ -531,5 +536,54 @@ func TestIsCloudflareChallengeError(t *testing.T) {
 	plainOrigin := errors.New("Web server is returning an unknown error between Cloudflare and origin")
 	if isCloudflareChallengeError(plainOrigin) {
 		t.Fatalf("expected plain origin error not to be recognized as challenge")
+	}
+}
+
+func TestManager_Cloudflare520RetriesSingleCredentialAfterCooldown(t *testing.T) {
+	withQuotaCooldownEnabled(t)
+	prevTransient := transientErrorCooldownSeconds.Load()
+	SetTransientErrorCooldownSeconds(1)
+	t.Cleanup(func() { transientErrorCooldownSeconds.Store(prevTransient) })
+
+	for _, tc := range []struct {
+		kind      string
+		retries   int
+		maxWait   time.Duration
+		wantCalls int
+	}{
+		{kind: "execute", retries: 1, maxWait: 30 * time.Second, wantCalls: 2},
+		{kind: "stream", retries: 1, maxWait: 30 * time.Second, wantCalls: 2},
+		{kind: "execute", retries: 0, maxWait: 30 * time.Second, wantCalls: 1},
+		{kind: "execute", retries: 1, maxWait: 500 * time.Millisecond, wantCalls: 1},
+	} {
+		t.Run(fmt.Sprintf("%s/retries=%d/maxWait=%s", tc.kind, tc.retries, tc.maxWait), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := NewManager(nil, nil, nil)
+				m.SetRetryConfig(tc.retries, tc.maxWait, 0)
+				executor := &transportThenSuccessExecutor{
+					identifier: "codex",
+					fail:       &Error{HTTPStatus: 520, Message: "Web server is returning an unknown error"},
+				}
+				m.RegisterExecutor(executor)
+				model := "cloudflare-520-" + uuid.NewString()
+				authID := "auth-520-" + uuid.NewString()
+				registry.GetGlobalRegistry().RegisterClient(authID, "codex", []*registry.ModelInfo{{ID: model}})
+				t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authID) })
+				if _, errRegister := m.Register(context.Background(), &Auth{ID: authID, Provider: "codex"}); errRegister != nil {
+					t.Fatalf("register auth: %v", errRegister)
+				}
+
+				errCall := invokeTerminalResponse(m, executor.Identifier(), model, tc.kind)
+				if calls := executor.callCount(); calls != tc.wantCalls {
+					t.Fatalf("executor calls = %d, want %d (err = %v)", calls, tc.wantCalls, errCall)
+				}
+				if tc.wantCalls == 2 && errCall != nil {
+					t.Fatalf("error = %v, want success after retry", errCall)
+				}
+				if tc.wantCalls == 1 && statusCodeFromError(errCall) != 520 {
+					t.Fatalf("error = %v, want upstream 520", errCall)
+				}
+			})
+		})
 	}
 }

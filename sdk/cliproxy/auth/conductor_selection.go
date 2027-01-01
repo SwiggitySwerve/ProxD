@@ -1966,7 +1966,8 @@ func isCredentialRetryRoundStatus(status int) bool {
 		http.StatusInternalServerError,
 		http.StatusBadGateway,
 		http.StatusServiceUnavailable,
-		http.StatusGatewayTimeout:
+		http.StatusGatewayTimeout,
+		520: // Cloudflare: unknown origin error
 		return true
 	default:
 		return false

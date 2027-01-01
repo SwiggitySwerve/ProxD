@@ -218,6 +218,7 @@ func TestManager_MarkResult_PreHTTPTransportFailureDoesNotCooldown(t *testing.T)
 	}{
 		{name: "typed tls handshake", err: resultErrorFromError(windowsCodexTLSHandshakeError())},
 		{name: "connection reset message", err: &Error{Message: "connection reset"}},
+		{name: "http2 protocol error from peer", err: &Error{Message: "stream error: stream ID 1; PROTOCOL_ERROR; received from peer"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -280,6 +281,7 @@ func TestManager_HTTP2ClosedConnectionRespectsRequestRetry(t *testing.T) {
 	for _, message := range []string{
 		"http2: client connection force closed via ClientConn.Close",
 		"http2: client conn is closed",
+		`Post "https://upstream.example/responses": stream error: stream ID 1; PROTOCOL_ERROR; received from peer`,
 	} {
 		for _, kind := range []string{"execute", "stream", "count"} {
 			for _, retries := range []int{0, 1} {
