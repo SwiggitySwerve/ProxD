@@ -6,11 +6,11 @@ import (
 	"fmt"
 	"net/http"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
-	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
 func TestIsCloudflareChallengeErrorMessage_ExcludesOriginErrors(t *testing.T) {
@@ -540,9 +540,7 @@ func TestIsCloudflareChallengeError(t *testing.T) {
 }
 
 func TestManager_Cloudflare520RetriesSingleCredentialAfterCooldown(t *testing.T) {
-	prevDisabled := quotaCooldownDisabled.Load()
-	quotaCooldownDisabled.Store(false)
-	t.Cleanup(func() { quotaCooldownDisabled.Store(prevDisabled) })
+	withQuotaCooldownEnabled(t)
 	prevTransient := transientErrorCooldownSeconds.Load()
 	SetTransientErrorCooldownSeconds(1)
 	t.Cleanup(func() { transientErrorCooldownSeconds.Store(prevTransient) })
@@ -559,46 +557,33 @@ func TestManager_Cloudflare520RetriesSingleCredentialAfterCooldown(t *testing.T)
 		{kind: "execute", retries: 1, maxWait: 500 * time.Millisecond, wantCalls: 1},
 	} {
 		t.Run(fmt.Sprintf("%s/retries=%d/maxWait=%s", tc.kind, tc.retries, tc.maxWait), func(t *testing.T) {
-			m := NewManager(nil, nil, nil)
-			m.SetRetryConfig(tc.retries, tc.maxWait, 0)
-			executor := &transportThenSuccessExecutor{
-				identifier: "codex",
-				fail:       &Error{HTTPStatus: 520, Message: "Web server is returning an unknown error"},
-			}
-			m.RegisterExecutor(executor)
-			model := "cloudflare-520-" + uuid.NewString()
-			authID := "auth-520-" + uuid.NewString()
-			registry.GetGlobalRegistry().RegisterClient(authID, "codex", []*registry.ModelInfo{{ID: model}})
-			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authID) })
-			if _, errRegister := m.Register(context.Background(), &Auth{ID: authID, Provider: "codex"}); errRegister != nil {
-				t.Fatalf("register auth: %v", errRegister)
-			}
-
-			var errCall error
-			req := cliproxyexecutor.Request{Model: model}
-			if tc.kind == "stream" {
-				var result *cliproxyexecutor.StreamResult
-				result, errCall = m.ExecuteStream(context.Background(), []string{"codex"}, req, cliproxyexecutor.Options{})
-				if errCall == nil {
-					for chunk := range result.Chunks {
-						if chunk.Err != nil {
-							errCall = chunk.Err
-						}
-					}
+			synctest.Test(t, func(t *testing.T) {
+				m := NewManager(nil, nil, nil)
+				m.SetRetryConfig(tc.retries, tc.maxWait, 0)
+				executor := &transportThenSuccessExecutor{
+					identifier: "codex",
+					fail:       &Error{HTTPStatus: 520, Message: "Web server is returning an unknown error"},
 				}
-			} else {
-				_, errCall = m.Execute(context.Background(), []string{"codex"}, req, cliproxyexecutor.Options{})
-			}
+				m.RegisterExecutor(executor)
+				model := "cloudflare-520-" + uuid.NewString()
+				authID := "auth-520-" + uuid.NewString()
+				registry.GetGlobalRegistry().RegisterClient(authID, "codex", []*registry.ModelInfo{{ID: model}})
+				t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authID) })
+				if _, errRegister := m.Register(context.Background(), &Auth{ID: authID, Provider: "codex"}); errRegister != nil {
+					t.Fatalf("register auth: %v", errRegister)
+				}
 
-			if calls := executor.callCount(); calls != tc.wantCalls {
-				t.Fatalf("executor calls = %d, want %d (err = %v)", calls, tc.wantCalls, errCall)
-			}
-			if tc.wantCalls == 2 && errCall != nil {
-				t.Fatalf("error = %v, want success after retry", errCall)
-			}
-			if tc.wantCalls == 1 && statusCodeFromError(errCall) != 520 {
-				t.Fatalf("error = %v, want upstream 520", errCall)
-			}
+				errCall := invokeTerminalResponse(m, executor.Identifier(), model, tc.kind)
+				if calls := executor.callCount(); calls != tc.wantCalls {
+					t.Fatalf("executor calls = %d, want %d (err = %v)", calls, tc.wantCalls, errCall)
+				}
+				if tc.wantCalls == 2 && errCall != nil {
+					t.Fatalf("error = %v, want success after retry", errCall)
+				}
+				if tc.wantCalls == 1 && statusCodeFromError(errCall) != 520 {
+					t.Fatalf("error = %v, want upstream 520", errCall)
+				}
+			})
 		})
 	}
 }
